@@ -873,7 +873,7 @@ treplace(void)
 		d.mode = 0751;
 		dirwstat(path, &d);
 	}
-	res = toolreplace(path, "world", "there");
+	res = toolreplace(path, "world", "there", "");
 	ok(strncmp(res, "error", 5) != 0, "replace succeeds");
 	free(res);
 	res = toolread(path);
@@ -887,30 +887,267 @@ treplace(void)
 		free(d);
 	}
 
-	res = toolreplace(path, "hello", "x");
+	res = toolreplace(path, "hello", "x", "");
 	ok(strncmp(res, "error", 5) == 0, "ambiguous match rejected");
+	ok(strstr(res, "Matches start at lines 1, 1") != nil,
+		"ambiguous match names the lines");
 	free(res);
 	res = toolread(path);
 	okstr(res, "hello there hello", "file untouched after rejection");
 	free(res);
 
-	res = toolreplace(path, "zebra", "x");
+	res = toolreplace(path, "zebra", "x", "");
 	ok(strncmp(res, "error", 5) == 0, "missing match rejected");
 	free(res);
 
-	res = toolreplace(path, "", "x");
+	res = toolreplace(path, "", "x", "");
 	ok(strncmp(res, "error", 5) == 0, "empty old_str rejected");
 	free(res);
 
-	res = toolreplace(path, " there", "");
-	ok(strncmp(res, "error", 5) != 0, "empty new_str deletes");
+	res = toolreplace(path, "there", "x", "maybe");
+	ok(strncmp(res, "error", 5) == 0, "malformed replace_all rejected");
+	free(res);
+
+	res = toolreplace(path, " there", "", "false");
+	ok(strncmp(res, "deleted 6 bytes", 15) == 0, "empty new_str deletes");
 	free(res);
 	res = toolread(path);
 	okstr(res, "hello hello", "delete result");
 	free(res);
 
+	res = toolreplace(path, "hello", "bye", "true");
+	ok(strncmp(res, "replaced 2 occurrences", 22) == 0, "replace_all replaces every match");
+	free(res);
+	res = toolread(path);
+	okstr(res, "bye bye", "replace_all result");
+	free(res);
+
+	res = toolreplace("tmp/relative", "a", "b", "");
+	ok(strstr(res, "must be absolute") != nil, "relative path rejected");
+	free(res);
+
 	remove(path);
 	free(path);
+}
+
+/*
+ * --- claude.c: what the edit tools tell the model.  These are
+ * the results that save rounds: line numbers and context on
+ * success, the file's real text on a near miss.
+ */
+static int
+writefixture(char *path, char *text, long n)
+{
+	int fd, rc;
+
+	fd = create(path, OWRITE, 0666);
+	if(fd < 0)
+		return 0;
+	rc = writeall(fd, text, n);
+	close(fd);
+	return rc == 0;
+}
+
+static void
+teditresults(void)
+{
+	char *path, *res, *big;
+	Fmt f;
+	int i;
+
+	path = esmprint("/tmp/claudetest.edit.%d", getpid());
+	if(!writefixture(path, "a\nb\n\tint x;\nc\nd\ne\nf\n", 20)){
+		ok(0, "edit results: create fixture");
+		free(path);
+		return;
+	}
+
+	/* success: line number and numbered context */
+	res = toolreplace(path, "int x;", "int y;", "");
+	ok(strncmp(res, "replaced 6 bytes with 6 bytes in ", 33) == 0,
+		"edit result: summary");
+	ok(strstr(res, "at line 3:\n") != nil, "edit result: line number");
+	ok(strstr(res, "     1\ta\n     2\tb\n     3\t\tint y;\n     4\tc\n     5\td\n") != nil,
+		"edit result: two lines of context either side");
+	ok(strstr(res, "     6\t") == nil, "edit result: no more context than that");
+	free(res);
+
+	/* spaces for a tab: the hint shows the real text */
+	res = toolreplace(path, "    int y;", "int z;", "");
+	ok(strncmp(res, "error: old_str not found", 24) == 0, "near miss: still an error");
+	ok(strstr(res, "Ignoring spaces and tabs, old_str matches at line 3") != nil,
+		"near miss: whitespace match located");
+	ok(strstr(res, "     3\t\tint y;\n") != nil, "near miss: exact file text shown");
+	free(res);
+
+	/* first line right, rest stale */
+	res = toolreplace(path, "\tint y;\nzzz\n", "", "");
+	ok(strstr(res, "The first line of old_str occurs at line 3") != nil,
+		"stale text: first line located");
+	ok(strstr(res, "     4\tc\n") != nil, "stale text: what follows is shown");
+	free(res);
+
+	/* nothing recognizable */
+	res = toolreplace(path, "nowhere to be found", "", "");
+	ok(strstr(res, "Re-read the region") != nil, "lost text: advice to re-read");
+	free(res);
+
+	/* a long replacement is elided in the middle */
+	fmtstrinit(&f);
+	for(i = 0; i < 20; i++)
+		fmtprint(&f, "line %d\n", i);
+	big = fmtstrflush(&f);
+	res = toolreplace(path, "c\n", big, "");
+	ok(strstr(res, "      \t...\n") != nil, "long edit: middle elided");
+	ok(strstr(res, "line 19") != nil && strstr(res, "line 10") == nil,
+		"long edit: ends shown, middle not");
+	free(res);
+	free(big);
+
+	/* a NUL byte would be lost on write-back: refuse */
+	writefixture(path, "abc\0def", 7);
+	res = toolreplace(path, "abc", "x", "");
+	ok(strstr(res, "NUL") != nil, "NUL: edit refused");
+	free(res);
+	{
+		Dir *d;
+		d = dirstat(path);
+		ok(d != nil && d->length == 7, "NUL: file untouched");
+		free(d);
+	}
+
+	remove(path);
+	free(path);
+}
+
+/* --- claude.c: read_file line ranges --- */
+
+static void
+treadrange(void)
+{
+	char *path, *res;
+
+	path = esmprint("/tmp/claudetest.range.%d", getpid());
+	if(!writefixture(path, "one\ntwo\nthree\nfour", 18)){
+		ok(0, "range: create fixture");
+		free(path);
+		return;
+	}
+	res = toolreadfile(path, "2", "2");
+	okstr(res, "     2\ttwo\n     3\tthree\n[lines 2-3 of 4]", "range: offset and limit");
+	free(res);
+	res = toolreadfile(path, "3", "");
+	okstr(res, "     3\tthree\n     4\tfour\n[lines 3-4 of 4]",
+		"range: offset alone runs to the end, unterminated last line counts");
+	free(res);
+	res = toolreadfile(path, "", "1");
+	okstr(res, "     1\tone\n[lines 1-1 of 4]", "range: limit alone starts at 1");
+	free(res);
+	res = toolreadfile(path, "2", "100");
+	okstr(res, "     2\ttwo\n     3\tthree\n     4\tfour\n[lines 2-4 of 4]",
+		"range: limit past the end is clipped");
+	free(res);
+	res = toolreadfile(path, "9", "");
+	ok(strstr(res, "past the end") != nil && strstr(res, "(4 lines") != nil,
+		"range: offset past the end says how long the file is");
+	free(res);
+	res = toolreadfile(path, "0", "");
+	ok(strncmp(res, "error", 5) == 0, "range: offset 0 rejected");
+	free(res);
+	res = toolreadfile(path, "x", "");
+	ok(strncmp(res, "error", 5) == 0, "range: non-numeric offset rejected");
+	free(res);
+	res = toolreadfile(path, "", "");
+	okstr(res, "one\ntwo\nthree\nfour", "range: no range means the verbatim file");
+	free(res);
+	remove(path);
+	free(path);
+}
+
+/* --- claude.c: create_file --- */
+
+static void
+tcreate(void)
+{
+	char *dir, *path, *res;
+	Dir d, *st;
+
+	dir = esmprint("/tmp/claudetest.create.%d", getpid());
+	path = esmprint("%s/sub/f", dir);
+	res = toolcreate(path, "first");
+	ok(strncmp(res, "created ", 8) == 0, "create: new file, parents made");
+	free(res);
+	nulldir(&d);
+	d.mode = 0640;
+	dirwstat(path, &d);
+	res = toolcreate(path, "second");
+	ok(strncmp(res, "replaced ", 9) == 0, "create: existing file replaced via install");
+	free(res);
+	res = toolread(path);
+	okstr(res, "second", "create: new contents");
+	free(res);
+	st = dirstat(path);
+	ok(st != nil && (st->mode & 0777) == 0640, "create: replacement keeps mode");
+	free(st);
+	res = toolcreate(dir, "x");
+	ok(strstr(res, "is a directory") != nil, "create: directory refused");
+	free(res);
+
+	remove(path);
+	free(path);
+	path = esmprint("%s/sub", dir);
+	remove(path);
+	free(path);
+	remove(dir);
+	free(dir);
+}
+
+/* --- claude.c: typed, optional tool parameters --- */
+
+static void
+tparams(void)
+{
+	Tooldef *td;
+	ToolCall *tc;
+	Json *schema, *input, *req, *props;
+	int i, hasoffset;
+
+	td = findtool("read_file");
+	ok(td != nil, "params: read_file exists");
+	if(td == nil)
+		return;
+	schema = toolschema(td);
+	props = jget(schema, "properties");
+	okstr(jstr(jget(props, "offset"), "type"), "integer", "params: offset is an integer");
+	req = jget(schema, "required");
+	hasoffset = 0;
+	for(i = 0; req != nil && i < req->nitem; i++)
+		if(strcmp(jidx(req, i)->str, "offset") == 0)
+			hasoffset = 1;
+	ok(req != nil && req->nitem == 1 && !hasoffset, "params: only path is required");
+	jsonfree(schema);
+
+	input = jsonparse("{\"path\":\"/x\",\"offset\":40}");
+	tc = emallocz(sizeof *tc, 1);
+	parseinput(tc, td, input);
+	okstr(tc->args[1], "40", "params: integer rendered as text");
+	okstr(tc->args[2], "", "params: omitted optional is empty");
+	toolfree(tc);
+	jsonfree(input);
+
+	td = findtool("replace_string");
+	input = jsonparse("{\"path\":\"/x\",\"old_str\":\"a\",\"new_str\":\"b\",\"replace_all\":true}");
+	tc = emallocz(sizeof *tc, 1);
+	parseinput(tc, td, input);
+	okstr(tc->args[3], "true", "params: boolean rendered as text");
+	toolfree(tc);
+	jsonfree(input);
+	input = jsonparse("{\"path\":\"/x\",\"offset\":\"7\"}");
+	tc = emallocz(sizeof *tc, 1);
+	parseinput(tc, findtool("read_file"), input);
+	okstr(tc->args[1], "7", "params: string-typed integer passed through");
+	toolfree(tc);
+	jsonfree(input);
 }
 
 /* --- claude.c: batch_replace tool --- */
@@ -1143,6 +1380,57 @@ done:
 		remove(paths[i]);
 		free(paths[i]);
 	}
+}
+
+/*
+ * Batch results: each edit's line number is reported against
+ * the final file, so an earlier edit's position moves when a
+ * later one adds lines above it, and replace_all works per
+ * edit.
+ */
+static void
+tbatchreport(void)
+{
+	char *a, *res, *want;
+	Json *edits, *e;
+
+	a = esmprint("/tmp/claudetest.batch.report.%d", getpid());
+	if(!batchwrite(a, "line1\nline2\nline3\nline4\nline5\n"))
+		goto done;
+	edits = jarray();
+	jappend(edits, batchedit(a, "line5", "L5"));
+	jappend(edits, batchedit(a, "line1", "L1\nextra"));
+	e = batchedit(a, "line", "row");
+	jset(e, "replace_all", jbool(1));
+	jappend(edits, e);
+	res = batchrun(edits);
+	ok(res != nil && strncmp(res, "applied 3 edits to 1 file\n", 26) == 0,
+		"batch report: summary");
+	want = esmprint("edit 1: %s line 6:\n", a);
+	ok(res != nil && strstr(res, want) != nil,
+		"batch report: earlier edit's line follows later insertions");
+	free(want);
+	ok(res != nil && strstr(res, "     6\tL5\n") != nil,
+		"batch report: context from the final file");
+	want = esmprint("edit 3: replaced 3 occurrences in %s at lines 3, 4, 5", a);
+	ok(res != nil && strstr(res, want) != nil, "batch report: replace_all lines");
+	free(want);
+	free(res);
+	res = toolread(a);
+	okstr(res, "L1\nextra\nrow2\nrow3\nrow4\nL5\n", "batch report: final contents");
+	free(res);
+
+	/* a non-boolean replace_all is rejected */
+	edits = jarray();
+	e = batchedit(a, "L5", "x");
+	jset(e, "replace_all", jintval(1));
+	jappend(edits, e);
+	res = batchrun(edits);
+	ok(res != nil && strncmp(res, "error:", 6) == 0, "batch: non-boolean replace_all rejected");
+	free(res);
+done:
+	remove(a);
+	free(a);
 }
 
 static void
@@ -2963,8 +3251,13 @@ threadmain(int argc, char **argv)
 	tcancel();
 	treadlimit();
 	treplace();
+	teditresults();
+	treadrange();
+	tcreate();
+	tparams();
 	tbatchreplace();
 	tbatchfilelimit();
+	tbatchreport();
 	tbatchschema();
 	tmkparents();
 	ttoolman();

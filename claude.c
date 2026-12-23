@@ -160,13 +160,29 @@ provof(Conv *c)
 	return &providers[c->prov];
 }
 
+/* limits for the edit tools; see editapply */
+enum {
+	Batchmaxedits = 32,
+	Batchmaxfiles = 16,
+	Batchmaxbytes = 1024*1024,
+};
+
 /*
  * Single source of truth for the tools we expose to the model.
  *
- * Most tools take up to Maxargs string parameters, all
- * required; params[0] is normally the path. batch_replace
- * instead takes one structured edits array.  The same table
- * drives the JSON schema (toolschema/mktools) and argument
+ * Most tools take up to Maxargs parameters; params[0] is
+ * normally the path. batch_replace instead takes one
+ * structured edits array.  A parameter's kind sets its schema
+ * type and its optional flag keeps it out of "required"; every
+ * value still reaches exectool as text (see parseinput).
+ *
+ * The descriptions are sent with every request (cached, but
+ * still context), so they say what changes the model's
+ * behavior and no more.  The edit tools in particular steer
+ * toward the cheap path: edit by content, read by line range,
+ * trust the context an edit returns instead of re-reading.
+ *
+ * The same table drives the JSON schema (toolschema/mktools) and argument
  * extraction (parseinput); ToolCall.args holds the values in
  * params order.  findtool() maps API names to the Acreate/...
  * enum.  Providers outside this file reach the table through
@@ -180,42 +196,51 @@ static Tooldef tools[] = {
 		 { "contents", "Complete file contents" }}},
 
 	{ Areplace, "replace_string",
-		"Replace the first exact match of old_str with new_str "
-		"in a file.  The old_str must match exactly one location "
-		"in the file.  If it matches zero times, an error is "
-		"returned (check for typos or stale text).  If it matches "
-		"more than once, an error is returned (include more "
-		"surrounding context in old_str to make it unique).  "
-		"To delete text, set new_str to the empty string.  "
-		"The file must already exist.  "
-		"Returns a summary of the replacement on success.",
-		{{ "path", "File path to edit" },
-		 { "old_str", "The exact text to search for in the file. "
-			"Must match exactly once." },
-		 { "new_str", "The replacement text. Use empty string to delete." }}},
+		"Replace exact text in an existing file.  old_str must "
+		"match exactly once, whitespace included (Plan 9 source "
+		"is tab-indented), unless replace_all is true, which "
+		"replaces every occurrence.  An empty new_str deletes.  "
+		"On success the result gives the line number and a few "
+		"numbered lines around the change, so re-reading the file "
+		"to check the edit is unnecessary.  On failure nothing "
+		"changes and the error shows the file's actual text where "
+		"old_str nearly matched.  For several edits, make several "
+		"calls in one turn, or use batch_replace.",
+		{{ "path", "Absolute path of the file to edit" },
+		 { "old_str", "The exact text to find" },
+		 { "new_str", "The replacement text (empty to delete)" },
+		 { "replace_all", "Replace every occurrence instead of "
+			"requiring a unique match (default false)", Pbool, 1 }}},
 
 	{ Abatchreplace, "batch_replace",
-		"Apply exact string replacements to existing files in one call. "
-		"Input is an edits array of {path, old_str, new_str} objects. "
-		"Each old_str must occur exactly once in the file state at "
-		"that step; edits to one file run in array order. Validate "
-		"every edit before writing any file. Files are staged before "
-		"installation, but Plan 9 cannot atomically commit several "
-		"files: an I/O or concurrent-change failure during commit "
-		"may leave earlier files changed. Inspect the error and files. "
-		"No commands are executed and no parent directories are created.",
-		{{ "edits", "Array of objects with string fields path, old_str, "
-			"new_str (empty new_str deletes text). Existing regular "
-			"files only; no NUL bytes. Maximum 32 edits, 16 files, "
-			"1 MiB total file contents." }}},
+		"Apply several exact-text replacements, possibly across "
+		"files, all or nothing: edits to one file apply in array "
+		"order, each matched against the text the earlier edits "
+		"left, and every edit is validated before any file is "
+		"written, so one failed edit changes nothing.  Each edit "
+		"follows the replace_string rules.  Returns numbered "
+		"context around each edit.  Plan 9 cannot commit several "
+		"files atomically: an I/O failure while writing may leave "
+		"earlier files changed, and the error says so.",
+		{{ "edits", "Array of {path, old_str, new_str, replace_all} "
+			"objects; path is absolute, replace_all optional. "
+			"Existing text files only. At most 32 edits, "
+			"16 files, 1 MiB total.", Pedits }}},
 
 	{ Adelete, "delete_file",
 		"Delete a file.",
 		{{ "path", "File path to delete" }}},
 
 	{ Aread, "read_file",
-		"Read the contents of a file and return them.",
-		{{ "path", "File path to read" }}},
+		"Read a file.  Without offset or limit, returns the "
+		"whole file verbatim (up to 256 KiB).  With either, "
+		"returns only those lines, each prefixed by its line "
+		"number and a tab (not part of the file), then a "
+		"[lines A-B of N] footer.  Prefer a line range for "
+		"large files or when you need only one region.",
+		{{ "path", "File path to read" },
+		 { "offset", "First line to return, 1-based (default 1)", Pint, 1 },
+		 { "limit", "Maximum number of lines (default: to end of file)", Pint, 1 }}},
 
 	{ Alist, "list_directory",
 		"List the contents of a directory. "
@@ -294,30 +319,44 @@ findtool(char *name)
 
 /*
  * Pull parameters out of a tool_use block's "input" object,
- * in Tooldef param order.  Missing parameters (and all
- * parameters of an unknown tool, td == nil) become "".
+ * in Tooldef param order, as text.  Missing parameters (and
+ * all parameters of an unknown tool, td == nil) become "".
+ * Integers and booleans are rendered as decimal and
+ * "true"/"false"; a model (local ones especially) that sends
+ * them as strings instead gets its string passed through, and
+ * the tool validates it.  Pedits is the raw JSON array text.
  */
 void
 parseinput(ToolCall *tc, Tooldef *td, Json *input)
 {
+	Json *v;
 	char *s;
 	int i;
 
 	for(i = 0; i < Maxargs; i++){
 		s = nil;
-		if(td != nil && td->params[i].name != nil){
-			if(td->type == Abatchreplace && i == 0){
-				Json *edits;
-				edits = jget(input, "edits");
-				if(edits != nil)
-					s = jsonstr(edits);
+		v = nil;
+		if(td != nil && td->params[i].name != nil)
+			v = jget(input, td->params[i].name);
+		if(v != nil){
+			if(td->params[i].kind == Pedits)
+				s = jsonstr(v);
+			else switch(v->type){
+			case Jstring:
+				s = estrdup(v->str);
+				break;
+			case Jbool:
+				s = estrdup(v->ival ? "true" : "false");
+				break;
+			case Jint:
+				s = esmprint("%lld", v->ival);
+				break;
+			case Jreal:
+				s = esmprint("%g", v->fval);
+				break;
 			}
-			else
-				s = jstr(input, td->params[i].name);
 		}
-		tc->args[i] = estrdup(s ? s : "");
-		if(td != nil && td->type == Abatchreplace && i == 0)
-			free(s);
+		tc->args[i] = s != nil ? s : estrdup("");
 	}
 }
 
@@ -382,12 +421,14 @@ readfile(int fd)
  * other readfile callers are unaffected.
  */
 static char*
-readfilelimit(int fd, long max, int *truncatedp)
+readfilen(int fd, long max, int *truncatedp, long *lenp)
 {
 	char *buf;
 	long n, len, cap;
 
 	*truncatedp = 0;
+	if(lenp != nil)
+		*lenp = 0;
 	cap = 8192;
 	if(cap > max + 1)
 		cap = max + 1;
@@ -424,7 +465,21 @@ readfilelimit(int fd, long max, int *truncatedp)
 		return nil;
 	}
 	buf[len] = '\0';
+	if(lenp != nil)
+		*lenp = len;
 	return buf;
+}
+
+/*
+ * readfilen without the byte count, for callers that treat the
+ * result as a C string anyway.  Callers that must not lose data
+ * after an embedded NUL (the edit tools, which write the file
+ * back) use readfilen and compare the count with strlen.
+ */
+static char*
+readfilelimit(int fd, long max, int *truncatedp)
+{
+	return readfilen(fd, max, truncatedp, nil);
 }
 
 static char *defaultsysprompt =
@@ -679,34 +734,49 @@ toolschema(Tooldef *td)
 	req = jarray();
 	for(tp = td->params; tp < td->params + Maxargs && tp->name != nil; tp++){
 		p = jobject();
-		if(td->type == Abatchreplace && tp == td->params){
+		switch(tp->kind){
+		case Pedits: {
 			Json *item, *fields, *field, *required;
+			char *names[] = { "path", "old_str", "new_str" };
+			int i;
+
 			jset(p, "type", jstring("array"));
 			jset(p, "minItems", jintval(1));
-			jset(p, "maxItems", jintval(32));
+			jset(p, "maxItems", jintval(Batchmaxedits));
 			item = jobject();
 			jset(item, "type", jstring("object"));
 			fields = jobject();
 			required = jarray();
-			{
-				char *names[] = { "path", "old_str", "new_str" };
-				int i;
-				for(i = 0; i < nelem(names); i++){
-					field = jobject();
-					jset(field, "type", jstring("string"));
-					jset(fields, names[i], field);
-					jappend(required, jstring(names[i]));
-				}
+			for(i = 0; i < nelem(names); i++){
+				field = jobject();
+				jset(field, "type", jstring("string"));
+				jset(fields, names[i], field);
+				jappend(required, jstring(names[i]));
 			}
+			field = jobject();
+			jset(field, "type", jstring("boolean"));
+			jset(fields, "replace_all", field);
 			jset(item, "properties", fields);
 			jset(item, "required", required);
 			jset(item, "additionalProperties", jbool(0));
 			jset(p, "items", item);
-		}else
+			break;
+		}
+		case Pint:
+			jset(p, "type", jstring("integer"));
+			jset(p, "minimum", jintval(1));
+			break;
+		case Pbool:
+			jset(p, "type", jstring("boolean"));
+			break;
+		default:
 			jset(p, "type", jstring("string"));
+			break;
+		}
 		jset(p, "description", jstring(tp->desc));
 		jset(props, tp->name, p);
-		jappend(req, jstring(tp->name));
+		if(!tp->optional)
+			jappend(req, jstring(tp->name));
 	}
 	jset(input, "properties", props);
 	jset(input, "required", req);
@@ -1429,6 +1499,17 @@ webhttp(Provider *p, Conv *c, char *url, char *postbody, int stream, int *clonef
 		close(fd);
 		goto err;
 	}
+	/*
+	 * Declare the body length.  Without it webfs sends any body
+	 * that fills its post buffer (64K) before postbody is closed
+	 * as Transfer-Encoding: chunked, which some small local
+	 * inference servers refuse.  With it webfs never chunks.
+	 */
+	if(postbody != nil
+	&& fprint(fd, "headers Content-Length: %ld\r\n", (long)strlen(postbody)) < 0){
+		close(fd);
+		goto err;
+	}
 	close(fd);
 
 	if(postbody != nil){
@@ -1500,10 +1581,190 @@ replyfree(Reply *r)
 
 enum {
 	Toolreadmax = 262144,	/* cap on read_file tool output; see readfilelimit */
+	Toolrangemax = 16*1024*1024,	/* cap on a file scanned for a line range */
 };
 
+/*
+ * Line helpers shared by read_file's line ranges and the edit
+ * tools' results and hints.  All take explicit lengths; none
+ * relies on fmt's %.*s, whose precision counts runes, not
+ * bytes.
+ */
+
+/* Number of newlines in p[0..n). */
+static long
+countnl(char *p, long n)
+{
+	long c;
+	char *e;
+
+	c = 0;
+	for(e = p + n; p < e && (p = memchr(p, '\n', e - p)) != nil; p++)
+		c++;
+	return c;
+}
+
+/* 1-based number of the line containing byte offset off. */
+static long
+lineno(char *data, long off)
+{
+	return countnl(data, off) + 1;
+}
+
+/* Number of lines in a buffer: a final unterminated line counts. */
+static long
+nlines(char *data, long len)
+{
+	if(len == 0)
+		return 0;
+	return countnl(data, len) + (data[len-1] != '\n');
+}
+
+/*
+ * Append the n bytes at p.  Copied through a buffer and printed
+ * with %s, cutting chunks only at rune boundaries, so UTF-8 is
+ * never split (fmt decodes and re-encodes runes, which would
+ * mangle half a sequence).
+ */
+static void
+fmtbytes(Fmt *f, char *p, long n)
+{
+	char buf[512];
+	long m;
+
+	while(n > 0){
+		m = n < sizeof buf - 1 ? n : sizeof buf - 1;
+		if(m < n)
+			while(m > 1 && (p[m] & 0xC0) == 0x80)
+				m--;
+		memmove(buf, p, m);
+		buf[m] = '\0';
+		fmtprint(f, "%s", buf);
+		p += m;
+		n -= m;
+	}
+}
+
+/*
+ * Print lines from..to (1-based, inclusive; stops early at the
+ * end of data) as "%6ld\t<text>\n", the cat -n layout models
+ * know.  Lines skipfrom..skipto are replaced by one "..." line
+ * (pass skipfrom > skipto to elide nothing).  A line longer
+ * than maxw bytes (0 = no limit) is cut, rune-aligned, and
+ * marked " [...]".  Printing stops early once the Fmt holds
+ * capout bytes (0 = no cap).  Returns the number of the last
+ * line printed or elided, 0 if none.
+ */
+static long
+printlines(Fmt *f, char *data, long len, long from, long to,
+	long skipfrom, long skipto, long maxw, long capout)
+{
+	char *p, *e, *nl;
+	long ln, w, last;
+
+	last = 0;
+	e = data + len;
+	for(p = data, ln = 1; p < e && ln <= to; p = nl + 1, ln++){
+		nl = memchr(p, '\n', e - p);
+		if(nl == nil)
+			nl = e;
+		if(ln < from)
+			continue;
+		if(capout > 0 && f->nfmt >= capout)
+			break;
+		last = ln;
+		if(ln >= skipfrom && ln <= skipto){
+			if(ln == skipfrom)
+				fmtprint(f, "      \t...\n");
+			continue;
+		}
+		w = nl - p;
+		fmtprint(f, "%6ld\t", ln);
+		if(maxw > 0 && w > maxw){
+			while(maxw > 1 && (p[maxw] & 0xC0) == 0x80)
+				maxw--;
+			fmtbytes(f, p, maxw);
+			fmtprint(f, " [...]\n");
+		}else{
+			fmtbytes(f, p, w);
+			fmtprint(f, "\n");
+		}
+	}
+	return last;
+}
+
+/*
+ * Parse an optional positive line-number argument.  "" leaves
+ * *vp alone (the default); anything else must be a positive
+ * decimal integer.  Returns 0 on success, -1 if malformed.
+ */
+static int
+parseposarg(char *s, long *vp)
+{
+	char *e;
+	long v;
+
+	if(s == nil || s[0] == '\0')
+		return 0;
+	v = strtol(s, &e, 10);
+	if(e == s || *e != '\0' || v < 1)
+		return -1;
+	*vp = v;
+	return 0;
+}
+
+/*
+ * read_file with a line range: lines offset..offset+limit-1,
+ * numbered, plus a footer giving the range and the file's line
+ * count, so the model knows where it is and how much is left.
+ * The whole file is scanned (up to Toolrangemax) because the
+ * total is part of the answer; the output is still capped at
+ * Toolreadmax, with a note naming the offset to continue from.
+ */
 static char*
-toolread(char *path)
+toolreadrange(int fd, char *path, char *offs, char *lims)
+{
+	long offset, limit, len, total, last, end;
+	int truncated;
+	char *data;
+	Fmt f;
+
+	offset = 1;
+	limit = 0;
+	if(parseposarg(offs, &offset) < 0)
+		return esmprint("error: offset must be a positive line number, not '%s'", offs);
+	if(parseposarg(lims, &limit) < 0)
+		return esmprint("error: limit must be a positive line count, not '%s'", lims);
+
+	data = readfilen(fd, Toolrangemax, &truncated, &len);
+	if(data == nil)
+		return esmprint("error: read %s: %r", path);
+	total = nlines(data, len);
+	if(offset > total){
+		free(data);
+		if(total == 0)
+			return esmprint("error: %s is empty", path);
+		return esmprint("error: offset %ld is past the end of %s (%ld lines%s)",
+			offset, path, total, truncated ? " in the first 16 MiB" : "");
+	}
+	last = total;
+	if(limit > 0 && offset + limit - 1 < total)
+		last = offset + limit - 1;
+
+	/* past the output cap, say where to resume */
+	fmtstrinit(&f);
+	end = printlines(&f, data, len, offset, last, 1, 0, 0, Toolreadmax);
+	if(end < last)
+		fmtprint(&f, "[output limit reached after line %ld; "
+			"continue with offset %ld]\n", end, end + 1);
+	fmtprint(&f, "[lines %ld-%ld of %ld%s]", offset, end, total,
+		truncated ? "+ (only the first 16 MiB were scanned)" : "");
+	free(data);
+	return fmtstrflush(&f);
+}
+
+static char*
+toolreadfile(char *path, char *offs, char *lims)
 {
 	int fd, truncated;
 	char *data, *out;
@@ -1528,17 +1789,31 @@ toolread(char *path)
 		free(d);
 	}
 
+	if((offs != nil && offs[0] != '\0') || (lims != nil && lims[0] != '\0')){
+		out = toolreadrange(fd, path, offs, lims);
+		close(fd);
+		return out;
+	}
+
 	data = readfilelimit(fd, Toolreadmax, &truncated);
 	close(fd);
 	if(data == nil)
 		return esmprint("error: read %s: %r", path);
 	if(truncated){
 		out = esmprint("warning: %s is larger than %d bytes; "
-			"output truncated\n%s", path, Toolreadmax, data);
+			"output truncated (read the rest by line range: "
+			"offset and limit)\n%s", path, Toolreadmax, data);
 		free(data);
 		return out;
 	}
 	return data;
+}
+
+/* the whole file, as read_file without a line range returns it */
+static char*
+toolread(char *path)
+{
+	return toolreadfile(path, "", "");
 }
 
 static char*
@@ -1741,15 +2016,20 @@ toolmk(char *dir, char *args)
  * silently lost -- it can be recovered by hand.
  *
  * Returns nil on success, or a malloc'd error string (caller
- * frees) on failure.
+ * frees) on failure.  *untouchedp is set when the failure
+ * happened before the original was removed -- path is exactly
+ * as it was -- so a caller may fall back to writing in place
+ * (create_file does, for files on servers that refuse the
+ * temporary sibling).
  */
 static char*
-installfile(char *path, char *data, long len)
+installfile1(char *path, char *data, long len, int *untouchedp)
 {
 	char *tmp, *leaf, *slash;
 	int fd, i;
 	Dir d, *orig;
 
+	*untouchedp = 1;
 	orig = dirstat(path);
 	if(orig == nil)
 		return esmprint("error: stat %s before install: %r", path);
@@ -1801,6 +2081,7 @@ installfile(char *path, char *data, long len)
 		free(tmp);
 		return esmprint("error: remove %s before install: %r", path);
 	}
+	*untouchedp = 0;
 
 	slash = strrchr(path, '/');
 	leaf = slash != nil ? slash + 1 : path;
@@ -1837,250 +2118,737 @@ installfile(char *path, char *data, long len)
 	return nil;
 }
 
-/*
- * replace_string: find old_str in the file, verify it occurs
- * exactly once, replace it with new_str.  Returns a status
- * string (caller frees).
- *
- * This is the content-addressed edit model used by Claude Code's
- * str_replace_editor.  It is safe against stale state: if the
- * file has changed and the old text is no longer present, the
- * operation fails loudly instead of silently corrupting.  It is
- * also safe against a write failure partway through the install
- * (see installfile): the original is never truncated until a
- * complete copy of the replacement is already verified on disk.
- */
 static char*
-toolreplace(char *path, char *oldstr, char *newstr)
+installfile(char *path, char *data, long len)
 {
-	int fd, count;
-	long filelen, oldlen, newlen;
-	char *data, *p, *match, *result, *err;
+	int untouched;
 
-	if(path == nil || path[0] == '\0')
-		return esmprint("error: no file path");
-	if(oldstr == nil || oldstr[0] == '\0')
-		return esmprint("error: old_str is empty");
-
-	fd = open(path, OREAD);
-	if(fd < 0)
-		return esmprint("error: open %s: %r", path);
-	data = readfile(fd);
-	close(fd);
-	if(data == nil)
-		return esmprint("error: read %s: %r", path);
-
-	filelen = strlen(data);
-	oldlen = strlen(oldstr);
-	newlen = (newstr != nil) ? strlen(newstr) : 0;
-
-	/* count occurrences of old_str */
-	count = 0;
-	match = nil;
-	for(p = data; (p = strstr(p, oldstr)) != nil; p += oldlen){
-		if(count == 0)
-			match = p;
-		count++;
-	}
-
-	if(count == 0){
-		free(data);
-		return esmprint("error: old_str not found in %s", path);
-	}
-	if(count > 1){
-		free(data);
-		return esmprint("error: old_str matches %d times in %s; "
-			"include more context to make it unique", count, path);
-	}
-
-	/* build replacement: prefix + new_str + suffix */
-	result = emalloc(filelen - oldlen + newlen + 1);
-	memmove(result, data, match - data);
-	if(newlen > 0)
-		memmove(result + (match - data), newstr, newlen);
-	memmove(result + (match - data) + newlen,
-		match + oldlen,
-		filelen - (match - data) - oldlen);
-	result[filelen - oldlen + newlen] = '\0';
-
-	free(data);
-
-	err = installfile(path, result, filelen - oldlen + newlen);
-	free(result);
-	if(err != nil)
-		return err;
-
-	if(newlen == 0)
-		return esmprint("deleted %ld bytes in %s", oldlen, path);
-	return esmprint("replaced %ld bytes with %ld bytes in %s",
-		oldlen, newlen, path);
+	return installfile1(path, data, len, &untouched);
 }
 
 /*
- * batch_replace validates the complete edit list in memory before
- * touching disk. A failure in validation changes nothing. Installation
- * uses installfile, which is not atomic across files on Plan 9; a late
- * I/O failure may leave earlier files committed. Report this explicitly.
- * This tool does not execute commands or create parent directories.
+ * create_file.  A new file is simply created.  An existing one
+ * used to be truncated and rewritten in place, so a failed
+ * write lost the old contents; now a non-empty regular file on
+ * a mounted file server is replaced through installfile, like
+ * an edit.  Everything else is still written in place, which
+ * is the only thing that works for synthetic files -- acme's
+ * windows, a claude9fs session's prompt or ctl, a device --
+ * and loses nothing for an empty file.  A server that refuses
+ * the temporary sibling (as synthetic servers do) also falls
+ * back to the in-place write; installfile1 guarantees the
+ * original was not touched in that case.
+ */
+static char*
+toolcreate(char *path, char *data)
+{
+	Dir *d;
+	char *err;
+	long n;
+	int fd, existed, atomic, untouched;
+
+	n = strlen(data);
+	existed = 0;
+	atomic = 0;
+	d = dirstat(path);
+	if(d != nil){
+		existed = 1;
+		if(d->qid.type & QTDIR){
+			free(d);
+			return esmprint("error: %s is a directory", path);
+		}
+		atomic = d->type == 'M' && d->length > 0
+			&& (d->qid.type & (QTAPPEND|QTEXCL|QTAUTH|QTMOUNT)) == 0;
+		free(d);
+	}else
+		mkparents(path);
+
+	if(atomic){
+		err = installfile1(path, data, n, &untouched);
+		if(err == nil)
+			return esmprint("replaced %s (%ld bytes)", path, n);
+		if(!untouched)
+			return err;
+		free(err);
+	}
+
+	fd = create(path, OWRITE, 0666);
+	if(fd < 0)
+		return esmprint("error: create %s: %r", path);
+	if(writeall(fd, data, n) < 0){
+		close(fd);
+		return esmprint("error: write %s: %r", path);
+	}
+	close(fd);
+	return esmprint("%s %s (%ld bytes)", existed ? "wrote" : "created",
+		path, n);
+}
+
+/*
+ * The edit tools: replace_string and batch_replace share one
+ * engine, editapply; replace_string is a batch of one edit.
+ *
+ * This is the content-addressed edit model of Claude Code's
+ * str_replace_editor, which models are trained on.  It is safe
+ * against stale state -- if the file has changed and old_str is
+ * no longer there, the edit fails loudly instead of corrupting
+ * -- and against a write failing partway (see installfile).
+ *
+ * Most of what an edit costs is not the edit but the rounds
+ * around it: a re-read to check the result, a retry after a
+ * miss.  So the results are built to make those unnecessary:
+ *
+ * - success returns the line number and a few numbered lines
+ *   of context around the change (snippet);
+ * - "not found" shows the file's actual text where old_str
+ *   nearly matched -- the usual culprits are tabs vs spaces
+ *   and a stale line (nomatchhint);
+ * - "matches N times" names the lines (manyhint), and
+ *   replace_all covers the case where every match should go.
+ *
+ * Validation happens entirely in memory before any file is
+ * written, so a failed edit changes nothing.  Files are read
+ * with a byte count: a file containing a NUL byte is refused,
+ * since treating it as a C string would silently drop
+ * everything after the NUL when the file was written back.
  */
 enum {
-	Batchmaxedits = 32,
-	Batchmaxfiles = 16,
-	Batchmaxbytes = 1024*1024,
+	Snipctx = 2,		/* context lines either side of an edit */
+	Snipmaxlines = 8,	/* longer edited regions are elided */
+	Snipmaxline = 160,	/* bytes shown per snippet line */
+	Snipmaxtotal = 6144,	/* snippet bytes per batch result */
+	Hintmaxlines = 30,	/* file lines shown by a not-found hint */
+	Maxeditlines = 10,	/* replace_all lines reported */
 };
 
-typedef struct Batchfile Batchfile;
-struct Batchfile {
+typedef struct Edit Edit;
+struct Edit {
 	char *path;
-	char *original;
-	char *data;
-	long len;
-	int changed;
+	char *old;
+	char *new;
+	int all;	/* replace_all: every occurrence, at least one */
+	int file;	/* index into editapply's files[] */
+	long at;	/* single match: offset of the new text in the
+			 * file's final contents; -1 if a later edit
+			 * overlapped it or it replaced several */
+	long len;	/* length of the new text */
+	int count;	/* occurrences replaced */
+	long lines[Maxeditlines];	/* lines of the first replacements */
+	int nlines;
 };
 
-static void
-batchfree(Batchfile *files, int n)
-{
-	int i;
+typedef struct Editfile Editfile;
+struct Editfile {
+	char *path;
+	char *original;	/* as read, for the pre-commit recheck */
+	long origlen;
+	char *data;	/* with the edits so far applied */
+	long len;
+	int nedits;
+	int changed;	/* data differs from original */
+};
 
-	for(i = 0; i < n; i++){
-		free(files[i].path);
-		free(files[i].original);
-		free(files[i].data);
+static char*	substrdup(char*, char*);
+
+#pragma	varargck	argpos	editerr	4
+
+/*
+ * An edit's error result.  In a batch it names the edit and
+ * says nothing changed; hint, if any, follows on the next
+ * lines.
+ */
+static char*
+editerr(int batch, int i, char *hint, char *fmt, ...)
+{
+	va_list arg;
+	char *msg, *out, *sep;
+
+	va_start(arg, fmt);
+	msg = vsmprint(fmt, arg);
+	va_end(arg);
+	if(msg == nil)
+		sysfatal("smprint: %r");
+	if(hint == nil)
+		hint = "";
+	sep = hint[0] != '\0' ? "\n" : "";
+	if(!batch)
+		out = esmprint("error: %s%s%s", msg, sep, hint);
+	else if(i > 0)
+		out = esmprint("error: edit %d: %s; no files changed%s%s",
+			i, msg, sep, hint);
+	else
+		out = esmprint("error: %s; no files changed%s%s", msg, sep, hint);
+	free(msg);
+	return out;
+}
+
+/*
+ * Read an existing text file for editing, at most room bytes.
+ * Returns nil and sets *datap/*lenp, or an error message (no
+ * "error:" prefix; caller frees).
+ */
+static char*
+editload(char *path, long room, char **datap, long *lenp)
+{
+	Dir *d;
+	char *data;
+	long n;
+	int fd, trunc;
+
+	d = dirstat(path);
+	if(d == nil)
+		return esmprint("%s: %r", path);
+	if(d->qid.type & QTDIR){
+		free(d);
+		return esmprint("%s is a directory", path);
+	}
+	if(d->length > room){
+		free(d);
+		return esmprint("%s would exceed the %d-byte edit limit",
+			path, Batchmaxbytes);
+	}
+	free(d);
+	fd = open(path, OREAD);
+	if(fd < 0)
+		return esmprint("open %s: %r", path);
+	data = readfilen(fd, room + 1, &trunc, &n);
+	close(fd);
+	if(data == nil)
+		return esmprint("read %s: %r", path);
+	if(trunc || n > room){
+		free(data);
+		return esmprint("%s would exceed the %d-byte edit limit",
+			path, Batchmaxbytes);
+	}
+	if(strlen(data) != n){
+		free(data);
+		return esmprint("%s contains NUL bytes (binary?); "
+			"the edit tools handle text files only", path);
+	}
+	*datap = data;
+	*lenp = n;
+	return nil;
+}
+
+static int
+ishspace(int c)
+{
+	return c == ' ' || c == '\t' || c == '\r';
+}
+
+/*
+ * If s occurs at p when spaces, tabs and CRs are ignored on
+ * both sides, return the end of the match in p, else nil.
+ */
+static char*
+wsmatch(char *p, char *s)
+{
+	for(;;){
+		while(ishspace(*s))
+			s++;
+		if(*s == '\0')
+			return p;
+		while(ishspace(*p))
+			p++;
+		if(*p != *s)
+			return nil;
+		p++;
+		s++;
 	}
 }
 
+/*
+ * Why old_str was not found, and the file's real text where
+ * it should have been, so the retry can copy it exactly
+ * instead of re-reading the file.  Tried in order: the same
+ * text with different spacing; the first non-blank line of
+ * old_str, showing what follows it in the file; else advice
+ * to re-read.
+ */
 static char*
-toolbatchreplace(char *spec)
+nomatchhint(char *data, long len, char *old)
 {
-	Batchfile files[Batchmaxfiles];
-	Json *edits, *edit, *v;
-	Dir *d;
-	char *path, *old, *new, *p, *match, *next, *err;
-	char *answer;
-	long total, oldlen, newlen, at;
-	int i, j, nf, fd, count;
+	Fmt f;
+	char *p, *e, *s, *ks, *ke, *key;
+	long ln, ln2, first, nold;
+	int n;
+
+	fmtstrinit(&f);
+	nold = nlines(old, strlen(old));
+
+	for(p = data; *p != '\0'; p++){
+		if(ishspace(*p))
+			continue;
+		e = wsmatch(p, old);
+		if(e == nil || e == p)
+			continue;
+		ln = lineno(data, p - data);
+		ln2 = lineno(data, e - 1 - data);
+		fmtprint(&f, "Ignoring spaces and tabs, old_str matches "
+			"at line %ld; check the indentation (tabs vs spaces) "
+			"and trailing blanks.  The file's text there, each "
+			"line prefixed by its number and a tab:\n", ln);
+		if(ln2 - ln + 1 > Hintmaxlines)
+			printlines(&f, data, len, ln, ln2, ln + Hintmaxlines/2,
+				ln2 - Hintmaxlines/2, 0, 0);
+		else
+			printlines(&f, data, len, ln, ln2, 1, 0, 0, 0);
+		return fmtstrflush(&f);
+	}
+
+	/* the first non-blank line of old_str, trimmed */
+	for(s = old;; s = e + 1){
+		e = strchr(s, '\n');
+		if(e == nil)
+			e = s + strlen(s);
+		for(ks = s; ks < e && ishspace(*ks); ks++)
+			;
+		for(ke = e; ke > ks && ishspace(ke[-1]); ke--)
+			;
+		if(ke > ks || *e == '\0')
+			break;
+	}
+	if(ke - ks >= 4){
+		key = substrdup(ks, ke);
+		n = 0;
+		first = 0;
+		for(p = data; (p = strstr(p, key)) != nil; p += ke - ks){
+			ln = lineno(data, p - data);
+			if(n == 0){
+				first = ln;
+				fmtprint(&f, "The first line of old_str occurs at line %ld", ln);
+			}else if(n < 5)
+				fmtprint(&f, ", %ld", ln);
+			else{
+				fmtprint(&f, ", ...");
+				break;
+			}
+			n++;
+		}
+		free(key);
+		if(n > 0){
+			fmtprint(&f, ", but what follows differs.  The file "
+				"from line %ld, each line prefixed by its number "
+				"and a tab:\n", first);
+			printlines(&f, data, len, first,
+				first + (nold < Hintmaxlines ? nold : Hintmaxlines),
+				1, 0, 0, 0);
+			return fmtstrflush(&f);
+		}
+	}
+	fmtprint(&f, "Not even old_str's first line occurs in the file; it "
+		"may have changed since you read it.  Re-read the region "
+		"(read_file with offset and limit) before retrying.");
+	return fmtstrflush(&f);
+}
+
+/* Where an ambiguous old_str matches. */
+static char*
+manyhint(char *data, char *old)
+{
+	Fmt f;
+	char *p, *prev;
+	long oldlen, ln;
+	int n;
+
+	fmtstrinit(&f);
+	oldlen = strlen(old);
+	fmtprint(&f, "Matches start at lines");
+	ln = 1;
+	prev = data;
+	n = 0;
+	for(p = data; (p = strstr(p, old)) != nil; p += oldlen){
+		ln += countnl(prev, p - prev);
+		prev = p;
+		if(n == Maxeditlines){
+			fmtprint(&f, ", ...");
+			break;
+		}
+		fmtprint(&f, "%s %ld", n > 0 ? "," : "", ln);
+		n++;
+	}
+	fmtprint(&f, ".");
+	return fmtstrflush(&f);
+}
+
+/*
+ * Numbered context around the new text at data[at..at+n): the
+ * edited lines plus Snipctx either side, the middle of a long
+ * region elided.
+ */
+static void
+snippet(Fmt *f, char *data, long len, long at, long n)
+{
+	long l1, l2, from;
+
+	l1 = lineno(data, at);
+	l2 = n > 0 ? lineno(data, at + n - 1) : l1;
+	from = l1 > Snipctx ? l1 - Snipctx : 1;
+	if(l2 - l1 + 1 > Snipmaxlines)
+		printlines(f, data, len, from, l2 + Snipctx,
+			l1 + Snipmaxlines/2, l2 - Snipmaxlines/2, Snipmaxline, 0);
+	else
+		printlines(f, data, len, from, l2 + Snipctx, 1, 0, Snipmaxline, 0);
+}
+
+/* A JSON or text boolean: 1, 0, or -1 if it is neither. */
+static int
+jboolval(Json *v)
+{
+	if(v == nil)
+		return 0;
+	if(v->type == Jbool)
+		return v->ival != 0;
+	if(v->type == Jstring){
+		if(strcmp(v->str, "true") == 0)
+			return 1;
+		if(strcmp(v->str, "false") == 0)
+			return 0;
+	}
+	return -1;
+}
+
+static int
+boolarg(char *s)
+{
+	if(s == nil || s[0] == '\0' || strcmp(s, "false") == 0)
+		return 0;
+	if(strcmp(s, "true") == 0)
+		return 1;
+	return -1;
+}
+
+/*
+ * Describe edit i's outcome and, budget permitting, show its
+ * context.  last says no later edit touched the same file, so
+ * replace_all's recorded line numbers are still accurate.
+ */
+static void
+editreport(Fmt *f, Edit *e, Editfile *ef, int batch, int last, long *budget)
+{
+	Fmt sf;
+	char *s;
+	long ln, oldlen;
+	int k;
+
+	oldlen = strlen(e->old);
+	if(e->count > 1){
+		fmtprint(f, "replaced %d occurrences in %s", e->count, e->path);
+		if(last){
+			fmtprint(f, " at lines");
+			for(k = 0; k < e->nlines; k++)
+				fmtprint(f, "%s %ld", k > 0 ? "," : "", e->lines[k]);
+			if(e->count > e->nlines)
+				fmtprint(f, ", ...");
+		}
+		return;
+	}
+	if(e->at < 0){
+		fmtprint(f, "%s: applied; a later edit in this batch "
+			"overlapped it", e->path);
+		return;
+	}
+	ln = lineno(ef->data, e->at);
+	if(batch)
+		fmtprint(f, "%s line %ld", e->path, ln);
+	else if(e->len == 0)
+		fmtprint(f, "deleted %ld bytes in %s at line %ld",
+			oldlen, e->path, ln);
+	else
+		fmtprint(f, "replaced %ld bytes with %ld bytes in %s at line %ld",
+			oldlen, e->len, e->path, ln);
+
+	fmtstrinit(&sf);
+	snippet(&sf, ef->data, ef->len, e->at, e->len);
+	s = fmtstrflush(&sf);
+	if(s != nil && strlen(s) <= *budget){
+		fmtprint(f, ":\n%s", s);
+		*budget -= strlen(s);
+	}
+	free(s);
+}
+
+/*
+ * Apply ne edits, in order, all or nothing.  batch selects the
+ * batch_replace wording.  Returns the result text (caller
+ * frees).
+ *
+ * Installation uses installfile per file, which is not atomic
+ * across files on Plan 9; a late I/O failure may leave earlier
+ * files committed, and the error says how many.  No commands
+ * run and no parent directories are created.
+ */
+static char*
+editapply(Edit *ed, int ne, int batch)
+{
+	Editfile files[Batchmaxfiles], *ef;
+	Edit *e, *e2;
+	char *p, *w, *m, *next, *err, *hint, *answer, *data;
+	long total, oldlen, newlen, at, mo, n, ln, budget;
+	long shift[Batchmaxedits];
+	char lost[Batchmaxedits];
+	vlong grow;
+	int i, j, k, nf, count, trunc, fd, ncommit, last;
 	Fmt f;
 
 	memset(files, 0, sizeof files);
 	nf = 0;
+	total = 0;
+	for(i = 0; i < ne; i++){
+		e = &ed[i];
+		e->file = -1;
+		e->at = -1;
+		e->count = 0;
+		e->nlines = 0;
+		if(e->path == nil || e->path[0] != '/'){
+			answer = editerr(batch, i+1, nil, "path must be absolute, not '%s'",
+				e->path != nil ? e->path : "");
+			goto out;
+		}
+		if(e->old == nil || e->old[0] == '\0'){
+			answer = editerr(batch, i+1, nil, "old_str is empty");
+			goto out;
+		}
+		if(e->new == nil)
+			e->new = "";
+
+		for(j = 0; j < nf && strcmp(files[j].path, e->path) != 0; j++)
+			;
+		if(j == nf){
+			if(nf == Batchmaxfiles){
+				answer = editerr(batch, 0, nil, "more than %d files", Batchmaxfiles);
+				goto out;
+			}
+			err = editload(e->path, Batchmaxbytes - total, &data, &n);
+			if(err != nil){
+				answer = editerr(batch, i+1, nil, "%s", err);
+				free(err);
+				goto out;
+			}
+			ef = &files[nf++];
+			ef->path = estrdup(e->path);
+			ef->original = data;
+			ef->origlen = n;
+			ef->data = estrdup(data);
+			ef->len = n;
+			total += n;
+		}
+		ef = &files[j];
+		e->file = j;
+
+		oldlen = strlen(e->old);
+		newlen = strlen(e->new);
+		count = 0;
+		m = nil;
+		for(p = ef->data; (p = strstr(p, e->old)) != nil; p += oldlen)
+			if(count++ == 0)
+				m = p;
+		if(count == 0){
+			hint = nomatchhint(ef->data, ef->len, e->old);
+			answer = editerr(batch, i+1, hint, "old_str not found in %s", e->path);
+			free(hint);
+			goto out;
+		}
+		if(count > 1 && !e->all){
+			hint = manyhint(ef->data, e->old);
+			answer = editerr(batch, i+1, hint, "old_str matches %d times in %s; "
+				"add surrounding context to make it unique, or set "
+				"replace_all to change every one", count, e->path);
+			free(hint);
+			goto out;
+		}
+		grow = (vlong)(newlen - oldlen) * count;
+		if(total + grow > Batchmaxbytes){
+			answer = editerr(batch, i+1, nil,
+				"the result would exceed the %d-byte edit limit", Batchmaxbytes);
+			goto out;
+		}
+		at = m - ef->data;
+
+		/*
+		 * Rebuild, noting the lines the replacements land on and
+		 * how each one moves the new text of earlier edits to
+		 * this file: shifted if it lies after, lost if overlapped.
+		 * Positions are compared in the old text's coordinates
+		 * and the shifts applied after the pass.
+		 */
+		memset(shift, 0, sizeof shift);
+		memset(lost, 0, sizeof lost);
+		next = emalloc(ef->len + grow + 1);
+		w = next;
+		ln = 1;
+		for(p = ef->data; (m = strstr(p, e->old)) != nil; p = m + oldlen){
+			memmove(w, p, m - p);
+			w += m - p;
+			ln += countnl(p, m - p);
+			if(e->nlines < Maxeditlines)
+				e->lines[e->nlines++] = ln;
+			memmove(w, e->new, newlen);
+			w += newlen;
+			ln += countnl(e->new, newlen);
+			mo = m - ef->data;
+			for(k = 0; k < i; k++){
+				e2 = &ed[k];
+				if(e2->file != j || e2->at < 0)
+					continue;
+				if(e2->at + e2->len > mo && e2->at < mo + oldlen)
+					lost[k] = 1;
+				else if(e2->at >= mo + oldlen)
+					shift[k] += newlen - oldlen;
+			}
+		}
+		n = ef->data + ef->len - p;
+		memmove(w, p, n);
+		w[n] = '\0';
+		for(k = 0; k < i; k++){
+			e2 = &ed[k];
+			if(e2->file != j || e2->at < 0)
+				continue;
+			if(lost[k])
+				e2->at = -1;
+			else
+				e2->at += shift[k];
+		}
+		e->at = count == 1 ? at : -1;
+		e->len = newlen;
+		e->count = count;
+
+		free(ef->data);
+		ef->data = next;
+		ef->len += grow;
+		total += grow;
+		ef->nedits++;
+	}
+
+	/*
+	 * Recheck every original before the first write: another
+	 * writer may have changed a file since it was read.  No
+	 * lock covers the window between here and installation.
+	 */
+	for(j = 0; j < nf; j++){
+		ef = &files[j];
+		ef->changed = ef->len != ef->origlen
+			|| memcmp(ef->data, ef->original, ef->len) != 0;
+		if(!ef->changed)
+			continue;
+		fd = open(ef->path, OREAD);
+		if(fd < 0){
+			answer = editerr(batch, 0, nil, "re-open %s: %r", ef->path);
+			goto out;
+		}
+		data = readfilen(fd, Batchmaxbytes + 1, &trunc, &n);
+		close(fd);
+		if(data == nil || trunc || n != ef->origlen
+		|| memcmp(data, ef->original, n) != 0){
+			free(data);
+			answer = editerr(batch, 0, nil, "%s changed while the edit "
+				"was being prepared; re-read it", ef->path);
+			goto out;
+		}
+		free(data);
+	}
+	ncommit = 0;
+	for(j = 0; j < nf; j++){
+		ef = &files[j];
+		if(!ef->changed)
+			continue;
+		err = installfile(ef->path, ef->data, ef->len);
+		if(err != nil){
+			if(batch && ncommit > 0){
+				answer = esmprint("%s; %d earlier file(s) in this batch "
+					"were already written; inspect them", err, ncommit);
+				free(err);
+			}else
+				answer = err;
+			goto out;
+		}
+		ncommit++;
+	}
+
+	fmtstrinit(&f);
+	if(batch){
+		fmtprint(&f, "applied %d edit%s to %d file%s", ne, ne == 1 ? "" : "s",
+			nf, nf == 1 ? "" : "s");
+		for(j = 0; j < nf; j++)
+			fmtprint(&f, "\n%s: %d edit%s%s", files[j].path, files[j].nedits,
+				files[j].nedits == 1 ? "" : "s",
+				files[j].changed ? "" : " (contents unchanged)");
+	}
+	budget = Snipmaxtotal;
+	for(i = 0; i < ne; i++){
+		e = &ed[i];
+		last = 1;
+		for(k = i + 1; k < ne; k++)
+			if(ed[k].file == e->file)
+				last = 0;
+		if(batch)
+			fmtprint(&f, "\nedit %d: ", i + 1);
+		editreport(&f, e, &files[e->file], batch, last, &budget);
+	}
+	answer = fmtstrflush(&f);
+
+out:
+	for(j = 0; j < nf; j++){
+		free(files[j].path);
+		free(files[j].original);
+		free(files[j].data);
+	}
+	return answer;
+}
+
+static char*
+toolreplace(char *path, char *oldstr, char *newstr, char *allarg)
+{
+	Edit e;
+	int all;
+
+	all = boolarg(allarg);
+	if(all < 0)
+		return esmprint("error: replace_all must be true or false, not '%s'", allarg);
+	memset(&e, 0, sizeof e);
+	e.path = path;
+	e.old = oldstr;
+	e.new = newstr;
+	e.all = all;
+	return editapply(&e, 1, 0);
+}
+
+/*
+ * batch_replace: parse the edits array and hand it to
+ * editapply.  The strings stay owned by the parsed JSON.
+ */
+static char*
+toolbatchreplace(char *spec)
+{
+	Edit ed[Batchmaxedits];
+	Json *edits, *edit, *v;
+	char *answer;
+	int i, all;
+
 	edits = jsonparse(spec);
 	if(edits == nil || edits->type != Jarray || edits->nitem < 1
 	|| edits->nitem > Batchmaxedits){
 		jsonfree(edits);
-		return estrdup("error: edits must be an array of 1 to 32 objects; no files changed");
+		return esmprint("error: edits must be an array of 1 to %d objects; "
+			"no files changed", Batchmaxedits);
 	}
-	total = 0;
+	memset(ed, 0, sizeof ed);
 	for(i = 0; i < edits->nitem; i++){
 		edit = jidx(edits, i);
-		v = jget(edit, "path");
-		path = v != nil && v->type == Jstring ? v->str : nil;
-		v = jget(edit, "old_str");
-		old = v != nil && v->type == Jstring ? v->str : nil;
-		v = jget(edit, "new_str");
-		new = v != nil && v->type == Jstring ? v->str : nil;
-		if(path == nil || path[0] != '/' || old == nil || old[0] == '\0' || new == nil){
-			answer = esmprint("error: edit %d requires absolute path and string old_str (nonempty), new_str; no files changed", i+1);
-			goto fail;
+		v = jget(edit, "replace_all");
+		all = jboolval(v);
+		ed[i].path = jstr(edit, "path");
+		ed[i].old = jstr(edit, "old_str");
+		ed[i].new = jstr(edit, "new_str");
+		if(ed[i].path == nil || ed[i].old == nil || ed[i].new == nil || all < 0){
+			jsonfree(edits);
+			return esmprint("error: edit %d needs string path, old_str "
+				"and new_str, and replace_all must be a boolean; "
+				"no files changed", i+1);
 		}
-		for(j = 0; j < nf && strcmp(files[j].path, path) != 0; j++)
-			;
-		if(j == nf){
-			if(nf == Batchmaxfiles){
-				answer = estrdup("error: more than 16 files; no files changed");
-				goto fail;
-			}
-			d = dirstat(path);
-			if(d == nil || (d->qid.type & QTDIR)){
-				free(d);
-				answer = esmprint("error: edit %d: %s is not an existing regular file; no files changed", i+1, path);
-				goto fail;
-			}
-			if(d->length < 0 || d->length > Batchmaxbytes - total){
-				free(d);
-				answer = estrdup("error: total file contents exceed 1 MiB; no files changed");
-				goto fail;
-			}
-			free(d);
-			fd = open(path, OREAD);
-			if(fd < 0){
-				answer = esmprint("error: open %s: %r; no files changed", path);
-				goto fail;
-			}
-			files[nf].path = estrdup(path);
-			nf++;
-			files[j].original = readfilelimit(fd, Batchmaxbytes - total + 1, &count);
-			close(fd);
-			if(files[j].original == nil || count
-			|| strlen(files[j].original) > Batchmaxbytes - total){
-				answer = esmprint("error: read %s failed or exceeded 1 MiB total; no files changed", path);
-				goto fail;
-			}
-			files[j].len = strlen(files[j].original);
-			files[j].data = estrdup(files[j].original);
-			total += files[j].len;
-		}
-		oldlen = strlen(old);
-		newlen = strlen(new);
-		count = 0;
-		match = nil;
-		for(p = files[j].data; (p = strstr(p, old)) != nil; p += oldlen){
-			if(count++ == 0)
-				match = p;
-		}
-		if(count != 1){
-			answer = esmprint("error: edit %d: old_str matches %d times in %s; no files changed", i+1, count, path);
-			goto fail;
-		}
-		at = match - files[j].data;
-		if(newlen > Batchmaxbytes - total + oldlen){
-			answer = estrdup("error: resulting contents exceed 1 MiB; no files changed");
-			goto fail;
-		}
-		next = emalloc(files[j].len - oldlen + newlen + 1);
-		memmove(next, files[j].data, at);
-		memmove(next + at, new, newlen);
-		memmove(next + at + newlen, match + oldlen,
-			files[j].len - at - oldlen);
-		files[j].len += newlen - oldlen;
-		next[files[j].len] = '\0';
-		total += newlen - oldlen;
-		free(files[j].data);
-		files[j].data = next;
-		files[j].changed++;
+		ed[i].all = all;
 	}
-	/* Recheck all originals before the first write. No global lock
-	 * protects external writers between this check and installation. */
-	for(j = 0; j < nf; j++){
-		fd = open(files[j].path, OREAD);
-		if(fd < 0){
-			answer = esmprint("error: re-open %s: %r; no files changed", files[j].path);
-			goto fail;
-		}
-		p = readfilelimit(fd, Batchmaxbytes + 1, &count);
-		close(fd);
-		if(p == nil || count || strcmp(p, files[j].original) != 0){
-			free(p);
-			answer = esmprint("error: %s changed during validation; no files changed", files[j].path);
-			goto fail;
-		}
-		free(p);
-	}
-	for(j = 0; j < nf; j++){
-		err = installfile(files[j].path, files[j].data, files[j].len);
-		if(err != nil){
-			answer = esmprint("error: commit %s: %s; %d earlier file(s) may have changed; inspect files", files[j].path, err, j);
-			free(err);
-			goto fail;
-		}
-	}
-	fmtstrinit(&f);
-	fmtprint(&f, "applied %d edits to %d files", edits->nitem, nf);
-	for(j = 0; j < nf; j++)
-		fmtprint(&f, "\n%s: %d edits", files[j].path, files[j].changed);
-	answer = fmtstrflush(&f);
-fail:
-	batchfree(files, nf);
+	answer = editapply(ed, edits->nitem, 1);
 	jsonfree(edits);
 	return answer;
 }
@@ -2741,7 +3509,6 @@ static char*
 exectool(Conv *c, ToolCall *tc)
 {
 	char *path;
-	int fd;
 
 	/*
 	 * Once a prompt is cancelled, no further tool starts.  The
@@ -2754,20 +3521,10 @@ exectool(Conv *c, ToolCall *tc)
 	path = tc->args[0];
 	switch(tc->type){
 	case Acreate:
-		mkparents(path);
-		fd = create(path, OWRITE, 0666);
-		if(fd < 0)
-			return esmprint("error: create %s: %r", path);
-		if(writeall(fd, tc->args[1], strlen(tc->args[1])) < 0){
-			close(fd);
-			return esmprint("error: write %s: %r", path);
-		}
-		close(fd);
-		return esmprint("created %s (%d bytes)",
-			path, (int)strlen(tc->args[1]));
+		return toolcreate(path, tc->args[1]);
 
 	case Areplace:
-		return toolreplace(path, tc->args[1], tc->args[2]);
+		return toolreplace(path, tc->args[1], tc->args[2], tc->args[3]);
 
 	case Abatchreplace:
 		return toolbatchreplace(path);
@@ -2778,7 +3535,7 @@ exectool(Conv *c, ToolCall *tc)
 		return esmprint("deleted %s", path);
 
 	case Aread:
-		return toolread(path);
+		return toolreadfile(path, tc->args[1], tc->args[2]);
 
 	case Alist:
 		return toollist(path);

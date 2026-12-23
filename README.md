@@ -29,8 +29,11 @@ following tools without asking you for confirmation each time:
 - `create_file` - create or overwrite a file at any path the
   process can write to.
 - `replace_string` - find and replace an exact string in an
-  existing file (must match exactly once).
-- `read_file` - read any file the process can read.
+  existing file (must match exactly once, unless `replace_all`).
+- `batch_replace` - several such replacements, across up to 16
+  files, validated together and applied all or nothing.
+- `read_file` - read any file the process can read, whole or
+  by line range.
 - `list_directory` - list any directory the process can read.
 - `delete_file` - remove a file at any path the process can
   write to.
@@ -541,7 +544,7 @@ Known limitations:
 
 When you write to `prompt`, claude9fs runs the full tool loop:
 Claude has access to file tools (`create_file`, `replace_string`,
-`read_file`, `list_directory`, `delete_file`) and a few utility
+`batch_replace`, `read_file`, `list_directory`, `delete_file`) and a few utility
 tools (`read_man_page`, `mk`, `web_search`, `web_fetch`) which
 are executed automatically as part of the round, with results
 sent back to Claude until it produces a final response.
@@ -610,18 +613,43 @@ input, like any other tool result) applies to whatever text
 comes back.
 
 The `replace_string` tool does content-addressed editing: it
-takes an `old_str` to find and a `new_str` to replace it with.
-The old string must match exactly once in the file -- if it
-matches zero times the tool returns an error (the text isn't
-there or has changed), and if it matches more than once the
-tool returns an error (the caller needs to include more
-surrounding context to make the match unique).  This is the
-same approach used by Claude Code's str_replace_editor and is
-safer than line-number-based editing, which can silently corrupt
-files when line numbers are stale or wrong.  The replacement is
-written completely to an exclusively-created temporary sibling
-before the original is removed, and its mode and group are preserved
-where the file server permits.
+takes an absolute `path`, an `old_str` to find and a `new_str` to
+replace it with.  The old string must match exactly once in the
+file, or the tool returns an error and changes nothing; with
+`replace_all` set it replaces every occurrence instead.  This is
+the same approach used by Claude Code's str_replace_editor -- the
+interface models are trained on -- and is safer than
+line-number-based editing, which can silently corrupt files when
+line numbers are stale or wrong.  `batch_replace` takes an array
+of the same edits (up to 32 edits, 16 files, 1 MiB) and applies
+them in order, all or nothing.  Both are one engine
+(`editapply` in `claude.c`).
+
+Most of the cost of an edit is the rounds around it -- re-reading
+the file to check the result, retrying after a miss -- so the
+results are designed to make those unnecessary:
+
+- Success reports the line number and a few numbered lines of
+  context around the change (the middle of a long change is
+  elided).
+- When `old_str` is not found, the error shows the file's actual
+  text where it nearly matched: the same text with different
+  spacing (tabs vs spaces is the usual culprit), or the text that
+  follows `old_str`'s first line.  The retry can copy it exactly.
+- When `old_str` matches several times, the error lists the lines.
+
+The edit tools refuse a file containing a NUL byte: earlier
+versions treated file contents as a C string and silently dropped
+everything after the first NUL when writing back.  An edit that
+leaves a file's contents unchanged does not rewrite it.
+
+The replacement is written completely to an exclusively-created
+temporary sibling before the original is removed, and its mode and
+group are preserved where the file server permits.  `create_file`
+now does the same when it overwrites a non-empty regular file;
+empty files, and synthetic files (acme windows, claude9fs's own
+`prompt` and `ctl`, devices) whose server refuses the temporary
+sibling, are still written in place.
 
 This is not a cross-process atomic compare-and-swap.  An editor,
 another session, or another process can still change the file between
@@ -632,7 +660,13 @@ the same file.
 
 The model-facing `read_file` result is capped at 256 KiB and reports
 when the cap is reached.  Directories are rejected in favor of
-`list_directory`.  The cap bounds memory and history growth, but it
+`list_directory`.  With the optional `offset` and/or `limit`
+arguments it returns just those lines, each prefixed with its line
+number and a tab, followed by a `[lines A-B of N]` footer; without
+them it returns the file verbatim, as before.  Reading one region of
+a large source file instead of all of it is the single biggest
+saving available to a model, because whatever it reads stays in the
+conversation and is resent on every later round.  The cap bounds memory and history growth, but it
 cannot prevent an arbitrary special file from blocking before it
 produces data.
 

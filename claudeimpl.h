@@ -28,7 +28,15 @@ enum {
 	Awebsearch,
 	Awebfetch,
 
-	Maxargs = 3,	/* max parameters per tool */
+	Maxargs = 4,	/* max parameters per tool */
+};
+
+/* Toolparam kinds: the JSON schema type advertised for a parameter */
+enum {
+	Pstring,	/* default (zero) */
+	Pint,		/* integer; parseinput renders it as decimal text */
+	Pbool,		/* boolean; parseinput renders "true" or "false" */
+	Pedits,		/* batch_replace's array of edit objects; raw JSON text */
 };
 
 /* one tool invocation requested by the model */
@@ -48,13 +56,17 @@ struct ToolCall {
  * Tool definitions: the single source of truth for the tools
  * exposed to the model lives in claude.c (Tooldef tools[]);
  * providers reach it through tooldef(i).  Each tool takes up
- * to Maxargs string parameters, all required; params[0] is
- * normally the path. batch_replace takes an edits array instead.
+ * to Maxargs parameters; params[0] is normally the path.
+ * batch_replace takes an edits array instead.  Every value
+ * reaches exectool as text in ToolCall.args (see parseinput);
+ * an optional parameter the model omitted arrives as "".
  */
 typedef struct Toolparam Toolparam;
 struct Toolparam {
 	char *name;
 	char *desc;
+	int kind;	/* Pstring, Pint, Pbool, Pedits */
+	int optional;	/* not listed in the schema's required array */
 };
 
 typedef struct Tooldef Tooldef;
