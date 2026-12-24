@@ -141,6 +141,7 @@ struct Ask {
 	char *name;	/* session name */
 	char *text;
 	int seen;	/* some client has read it */
+	int seenall;	/* ... one that reads every session's questions */
 	int answer;	/* -1 until answered */
 	char *reason;
 	Ask *next;
@@ -746,13 +747,31 @@ undobase(void)
 }
 
 /*
+ * Is a client still busy with a question ahead of a?  It gets
+ * only the oldest one, so it cannot have read a yet.  Called
+ * with asklk held.
+ */
+static int
+askbehind(Ask *a)
+{
+	Ask *b;
+
+	for(b = asks; b != a; b = b->next)
+		if(b->answer < 0 && (b->seenall || b->seen && b->sid == a->sid))
+			return 1;
+	return 0;
+}
+
+/*
  * Guard.ask: queue a question and wait for the answer.  Called
  * from a prompt's worker or one of its tool procs, never from
  * the srv loop, so sleeping here holds up only that prompt.  It
  * polls because it must also notice a cancel, and because a
  * question nobody reads has to fail instead of hanging: a
  * script driving the files directly has no one to ask.  Once a
- * client has read the question it waits as long as it takes.
+ * client has read the question it waits as long as it takes, and
+ * so do those queued behind it: their time starts when it is
+ * answered.
  */
 static int
 guardask(void *aux, char *text, char **reasonp)
@@ -795,6 +814,8 @@ guardask(void *aux, char *text, char **reasonp)
 			a->reason = estrdup(Cancelmsg);
 			break;
 		}
+		if(askbehind(a))
+			t0 = time(0);
 		if(!a->seen && time(0) - t0 > Asktimeout){
 			a->answer = Askno;
 			a->reason = estrdup("no client is attached to approve it");
@@ -1638,6 +1659,8 @@ pendingtext(int sid)
 	for(a = asks; a != nil; a = a->next)
 		if(a->answer < 0 && (sid == 0 || a->sid == sid-1)){
 			a->seen = 1;
+			if(sid == 0)
+				a->seenall = 1;
 			s = esmprint("id %d\nsession %s\n%s", a->id, a->name, a->text);
 			break;
 		}

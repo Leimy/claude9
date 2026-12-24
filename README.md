@@ -111,18 +111,13 @@ namespace the server runs in.
 
 ### Recommendations
 
-- **Sandbox the namespace.**  This is the actual security
-  boundary; everything else below is harm reduction.  Run
-  claudetalk (and its
-  underlying claude9fs) inside an `rfork n` namespace that
-  only exposes what the model needs to see.  For example,
-  hide `/mnt/term` if you are a drawterm/cpu client, hide
-  `/usr/$user` if your home tree contains secrets, and use
-  a private `/mnt` ramfs with only `/mnt/web` and
-  `/mnt/factotum` selectively bound in.  Plan 9 namespaces
-  are the natural tool for this; a short rc wrapper around
-  `rfork n` followed by whatever `bind` calls suit your
-  setup is all it takes.
+- **Run it in a box.**  `claudetalk -S .` shows the model the
+  current directory and hides the rest of `$home`, `/mnt`, `/n`
+  and `/tmp`; a box file lists more.  This needs the separate
+  mediator package, and it guards against mistakes rather than
+  hostile code.  See Boxes for both.  Without the mediator, you
+  can start claudetalk in an `rfork n` namespace of your own that
+  hides what the model should not see.
 - Keep the source trees you let it edit under version control
   and commit before each session.
 - Do not run it as a user that has your long-term secrets in
@@ -182,6 +177,8 @@ and all of them see sub-agents' questions; the first answer counts.
 **A question nobody reads within 20 seconds is refused.**  Scripts and
 other clients that write `prompt` directly therefore need
 `claude9fs -w dir`, `claude9fs -U` (never ask), or the files below.
+Time spent queued behind a question you are still answering does not
+count, unless that one came from the other server (main or sub-agent).
 
 ### Undo
 
@@ -235,6 +232,11 @@ also mount it; confining mk is planned.
 
 ## Boxes: choosing what the model can see
 
+A box runs claudetalk and its servers in a sandbox that shows the
+directories you list, plus what the system needs to run.  Approvals
+ask before risky changes; a box also keeps the rest of your files from
+being read.  Boxes are optional, and need the mediator (see below).
+
 	cd project; claudetalk -S .     # sees this directory only
 
 For anything more, write a box file and edit it:
@@ -254,19 +256,40 @@ While it runs, from another window (a box cannot widen itself):
 	claudebox ro /some/dir          # appears at once as $home/work/dir
 	claudebox rw /some/dir
 	claudebox drop dir
-	claudebox log
+	claudebox log                   # every request the box has made
 
+With several boxes running, say which: `claudebox -b foo ro /some/dir`.
 Those changes last until the box exits; edit the box file to keep them.
 `hide` takes effect only at the start.  Approvals still apply inside,
 and undo backups go to the real `$home/lib/claude9.undo`.  The rest of
 `$home`, `/mnt`, `/n` and `/tmp` look empty; `/sys` and `/rc` are
 read-only.  A `-K` directory must be listed in the box file.
 
-Needs `mediator` and `nsmanager` installed, and the mediator source
-directory for `sandbox.rc` (`$cb_med`, default
-`/usr/dave/work/mediator`).  It guards against mistakes, not hostile
-code: the network, `#` devices and files reached through `/bin` are not
-closed off.  The comments in `claudebox` explain how it works.
+A box guards against mistakes, not hostile code: the network, `#`
+devices and files reached through `/bin` are not closed off.
+
+### The mediator
+
+`claudebox`, which `claudetalk -S` runs, depends on the mediator, a
+separate project: https://github.com/Leimy/mediator.  claude9 does not
+include it, and without `-S` does not need it.  claudebox uses three
+parts of it:
+
+	mediator     9P server that exports the listed directories and checks
+	             permissions on every request
+	nsmanager    adds, removes and lists directories in a running box
+	sandbox.rc   hides everything else and runs claudetalk inside
+
+Fetch it and run `mk install` in its source directory.  That puts
+`mediator` and `nsmanager` in `$home/bin/$objtype`, which must be bound
+onto `/bin`, as the usual profile does.  Keep the source: `sandbox.rc`
+is run from there.  Unless it is in `/usr/dave/work/mediator`, set `cb_med`
+to its location, for example in `$home/lib/profile`:
+
+	cb_med=$home/src/mediator
+
+claudebox checks for all three before it starts, and says which is
+missing.  The comments in `claudebox` explain how the pieces fit.
 
 ## Building
 
@@ -274,12 +297,13 @@ closed off.  The comments in `claudebox` explain how it works.
 	mk install
 
 This builds claude9fs and claudegraph and installs them to
-`$home/bin/$objtype`.  The `claudetalk` rc script is installed
-to `/rc/bin`, which is
+`$home/bin/$objtype`.  The `claudetalk` and `claudebox` rc scripts
+are installed to `/rc/bin`, which is
 the canonical location for system-wide rc scripts on 9front;
 `mk install` therefore needs write permission there (run it as
 the appropriate user, e.g. `glenda` on a default 9front install,
-or adjust `RCBIN` in the mkfile).
+or adjust `RCBIN` in the mkfile).  Boxes also need the mediator,
+which is built and installed separately; see The mediator.
 
 ## Setup
 
@@ -1655,6 +1679,8 @@ can also drive them from rc without claudetalk:
 	webfs (for HTTP(S) API access)
 	Anthropic and/or OpenAI API key
 	libview at the path configured by the mkfile (for claudegraph)
+	mediator, https://github.com/Leimy/mediator (optional; for claudebox
+		and claudetalk -S)
 
 ## License
 

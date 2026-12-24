@@ -2120,7 +2120,7 @@ installfile1(char *path, char *data, long len, int *untouchedp)
 {
 	char *tmp, *leaf, *slash;
 	int fd, i;
-	Dir d, *orig;
+	Dir d, *orig, *td;
 
 	*untouchedp = 1;
 	orig = dirstat(path);
@@ -2156,10 +2156,18 @@ installfile1(char *path, char *data, long len, int *untouchedp)
 	}
 	close(fd);
 
-	/* Preserve writable metadata that the server permits us to set. */
+	/*
+	 * Preserve writable metadata that the server permits us to set.
+	 * Name the group only if it must change: some servers (the
+	 * claudebox mediator) refuse any wstat that names a gid, even
+	 * the one the file already has.
+	 */
 	nulldir(&d);
 	d.mode = orig->mode;
-	d.gid = orig->gid;
+	td = dirstat(tmp);
+	if(td == nil || strcmp(td->gid, orig->gid) != 0)
+		d.gid = orig->gid;
+	free(td);
 	if(dirwstat(tmp, &d) < 0){
 		remove(tmp);
 		free(orig);
@@ -2199,7 +2207,11 @@ installfile1(char *path, char *data, long len, int *untouchedp)
 		close(fd);
 		nulldir(&d);
 		d.mode = orig->mode;
-		d.gid = orig->gid;
+		/* as above, name the group only if it must change */
+		td = dirstat(path);
+		if(td == nil || strcmp(td->gid, orig->gid) != 0)
+			d.gid = orig->gid;
+		free(td);
 		dirwstat(path, &d);
 		remove(tmp);
 		free(orig);
