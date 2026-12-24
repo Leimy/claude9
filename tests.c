@@ -23,6 +23,9 @@
  */
 #include "claude.c"
 
+/* what the server's workers get; libthread's default is 8K */
+int mainstacksize = 32*1024;
+
 static int nrun;
 static int nfail;
 
@@ -509,6 +512,59 @@ tcompact(void)
 	convfree(c);
 }
 
+/*
+ * --- claude.c: thinking blocks are signed over the history
+ * before them, so once that changes they must not be resent.
+ */
+static int
+sentthinking(Conv *c)
+{
+	Json *req;
+	char *s;
+	int r;
+
+	req = anthropicbuildreq(c);
+	s = jsonstr(jget(req, "messages"));
+	r = strstr(s, "hmm") != nil || strstr(s, "blob") != nil;
+	ok(strstr(s, "\"answer\"") != nil, "thinking: reply text always sent");
+	free(s);
+	jsonfree(req);
+	return r;
+}
+
+static void
+tthinking(void)
+{
+	static char *raw =
+		"[{\"type\":\"thinking\",\"thinking\":\"hmm\",\"signature\":\"sig\"},"
+		"{\"type\":\"redacted_thinking\",\"data\":\"blob\"},"
+		"{\"type\":\"text\",\"text\":\"answer\"}]";
+	static char *sigerr =
+		"API error: messages.1.content.0: Invalid `signature` in "
+		"`thinking` block. The block is bound to a different conversation.";
+	Conv *c;
+
+	c = convnew("k", "m", 100, "s", nil);
+	convappend(c, msgnew(Muser, "u1", nil));
+	convappend(c, msgnew(Massistant, "a1", nil));
+	convappend(c, msgnew(Muser, "u2", nil));
+	convappend(c, msgnew(Massistant, "answer", raw));
+	convcompact(c, 2);
+	ok(sentthinking(c), "thinking: kept when compact drops nothing");
+	convcompact(c, 1);
+	ok(!sentthinking(c), "thinking: not sent after compact");
+	convappend(c, msgnew(Muser, "u3", nil));
+	convappend(c, msgnew(Massistant, "answer", raw));
+	ok(sentthinking(c), "thinking: new blocks after compact are sent");
+
+	ok(!anthropicquirk(c, nil), "thinking quirk: nil error");
+	ok(!anthropicquirk(c, "API error: overloaded"), "thinking quirk: other error");
+	ok(anthropicquirk(c, sigerr), "thinking quirk: bad signature retries");
+	ok(!sentthinking(c), "thinking quirk: retry leaves the blocks out");
+	ok(!anthropicquirk(c, sigerr), "thinking quirk: retries only once");
+	convfree(c);
+}
+
 /* --- claude.c: tool-call path hashing --- */
 
 static void
@@ -873,7 +929,7 @@ treplace(void)
 		d.mode = 0751;
 		dirwstat(path, &d);
 	}
-	res = toolreplace(path, "world", "there", "");
+	res = toolreplace(nil, path, "world", "there", "");
 	ok(strncmp(res, "error", 5) != 0, "replace succeeds");
 	free(res);
 	res = toolread(path);
@@ -887,7 +943,7 @@ treplace(void)
 		free(d);
 	}
 
-	res = toolreplace(path, "hello", "x", "");
+	res = toolreplace(nil, path, "hello", "x", "");
 	ok(strncmp(res, "error", 5) == 0, "ambiguous match rejected");
 	ok(strstr(res, "Matches start at lines 1, 1") != nil,
 		"ambiguous match names the lines");
@@ -896,33 +952,33 @@ treplace(void)
 	okstr(res, "hello there hello", "file untouched after rejection");
 	free(res);
 
-	res = toolreplace(path, "zebra", "x", "");
+	res = toolreplace(nil, path, "zebra", "x", "");
 	ok(strncmp(res, "error", 5) == 0, "missing match rejected");
 	free(res);
 
-	res = toolreplace(path, "", "x", "");
+	res = toolreplace(nil, path, "", "x", "");
 	ok(strncmp(res, "error", 5) == 0, "empty old_str rejected");
 	free(res);
 
-	res = toolreplace(path, "there", "x", "maybe");
+	res = toolreplace(nil, path, "there", "x", "maybe");
 	ok(strncmp(res, "error", 5) == 0, "malformed replace_all rejected");
 	free(res);
 
-	res = toolreplace(path, " there", "", "false");
+	res = toolreplace(nil, path, " there", "", "false");
 	ok(strncmp(res, "deleted 6 bytes", 15) == 0, "empty new_str deletes");
 	free(res);
 	res = toolread(path);
 	okstr(res, "hello hello", "delete result");
 	free(res);
 
-	res = toolreplace(path, "hello", "bye", "true");
+	res = toolreplace(nil, path, "hello", "bye", "true");
 	ok(strncmp(res, "replaced 2 occurrences", 22) == 0, "replace_all replaces every match");
 	free(res);
 	res = toolread(path);
 	okstr(res, "bye bye", "replace_all result");
 	free(res);
 
-	res = toolreplace("tmp/relative", "a", "b", "");
+	res = toolreplace(nil, "tmp/relative", "a", "b", "");
 	ok(strstr(res, "must be absolute") != nil, "relative path rejected");
 	free(res);
 
@@ -963,7 +1019,7 @@ teditresults(void)
 	}
 
 	/* success: line number and numbered context */
-	res = toolreplace(path, "int x;", "int y;", "");
+	res = toolreplace(nil, path, "int x;", "int y;", "");
 	ok(strncmp(res, "replaced 6 bytes with 6 bytes in ", 33) == 0,
 		"edit result: summary");
 	ok(strstr(res, "at line 3:\n") != nil, "edit result: line number");
@@ -973,7 +1029,7 @@ teditresults(void)
 	free(res);
 
 	/* spaces for a tab: the hint shows the real text */
-	res = toolreplace(path, "    int y;", "int z;", "");
+	res = toolreplace(nil, path, "    int y;", "int z;", "");
 	ok(strncmp(res, "error: old_str not found", 24) == 0, "near miss: still an error");
 	ok(strstr(res, "Ignoring spaces and tabs, old_str matches at line 3") != nil,
 		"near miss: whitespace match located");
@@ -981,14 +1037,14 @@ teditresults(void)
 	free(res);
 
 	/* first line right, rest stale */
-	res = toolreplace(path, "\tint y;\nzzz\n", "", "");
+	res = toolreplace(nil, path, "\tint y;\nzzz\n", "", "");
 	ok(strstr(res, "The first line of old_str occurs at line 3") != nil,
 		"stale text: first line located");
 	ok(strstr(res, "     4\tc\n") != nil, "stale text: what follows is shown");
 	free(res);
 
 	/* nothing recognizable */
-	res = toolreplace(path, "nowhere to be found", "", "");
+	res = toolreplace(nil, path, "nowhere to be found", "", "");
 	ok(strstr(res, "Re-read the region") != nil, "lost text: advice to re-read");
 	free(res);
 
@@ -997,7 +1053,7 @@ teditresults(void)
 	for(i = 0; i < 20; i++)
 		fmtprint(&f, "line %d\n", i);
 	big = fmtstrflush(&f);
-	res = toolreplace(path, "c\n", big, "");
+	res = toolreplace(nil, path, "c\n", big, "");
 	ok(strstr(res, "      \t...\n") != nil, "long edit: middle elided");
 	ok(strstr(res, "line 19") != nil && strstr(res, "line 10") == nil,
 		"long edit: ends shown, middle not");
@@ -1006,7 +1062,7 @@ teditresults(void)
 
 	/* a NUL byte would be lost on write-back: refuse */
 	writefixture(path, "abc\0def", 7);
-	res = toolreplace(path, "abc", "x", "");
+	res = toolreplace(nil, path, "abc", "x", "");
 	ok(strstr(res, "NUL") != nil, "NUL: edit refused");
 	free(res);
 	{
@@ -1186,7 +1242,7 @@ batchrun(Json *edits)
 	char *spec, *res;
 
 	spec = jsonstr(edits);
-	res = toolbatchreplace(spec);
+	res = toolbatchreplace(nil, spec);
 	free(spec);
 	jsonfree(edits);
 	return res;
@@ -1294,7 +1350,7 @@ tbatchreplace(void)
 	batchreject(edits, a, b, "batch: non-object edit rejected");
 	batchreject(jarray(), a, b, "batch: empty array rejected");
 	batchreject(jobject(), a, b, "batch: non-array rejected");
-	res = toolbatchreplace("[");
+	res = toolbatchreplace(nil, "[");
 	ok(res != nil && strncmp(res, "error:", 6) == 0, "batch: malformed JSON rejected");
 	free(res);
 
@@ -3229,6 +3285,307 @@ trunc:
 	free(path2);
 }
 
+/*
+ * --- guard.c: policy, backups, undo.  A canned ask function
+ * stands in for the user: it counts questions, keeps the last
+ * one, and gives whatever answer the test set.
+ */
+static int askanswer;
+static int nask;
+static char *asktext;
+
+static int
+testask(void*, char *text, char **reason)
+{
+	nask++;
+	free(asktext);
+	asktext = estrdup(text);
+	if(askanswer == Askno)
+		*reason = estrdup("because I said so");
+	return askanswer;
+}
+
+/* run one tool call through exectool, the way a model's call arrives */
+static char*
+runone(Conv *c, int type, char *a0, char *a1, char *a2)
+{
+	ToolCall tc;
+
+	memset(&tc, 0, sizeof tc);
+	tc.type = type;
+	tc.args[0] = a0;
+	tc.args[1] = a1;
+	tc.args[2] = a2;
+	tc.args[3] = "";
+	return exectool(c, &tc);
+}
+
+/* does the call succeed, and with how many questions? */
+static void
+okrun(Conv *c, int type, char *a0, char *a1, char *a2, int good, int asks, char *name)
+{
+	char *res;
+	int iserr;
+
+	nask = 0;
+	res = runone(c, type, a0, a1, a2);
+	iserr = strncmp(res, "error:", 6) == 0;
+	nrun++;
+	if(iserr == good || nask != asks){
+		fprint(2, "FAIL: %s: %d questions, result %s\n", name, nask, res);
+		nfail++;
+	}
+	free(res);
+}
+
+static void
+okfile(char *path, char *want, char *name)
+{
+	char *s;
+
+	s = toolread(path);
+	okstr(s, want, name);
+	free(s);
+}
+
+static int
+exists(char *path)
+{
+	Dir *d;
+
+	d = dirstat(path);
+	free(d);
+	return d != nil;
+}
+
+static void
+rmtree(char *path)
+{
+	Dir *d;
+	char *p;
+	long i, n;
+	int fd;
+
+	fd = open(path, OREAD);
+	if(fd >= 0){
+		n = dirreadall(fd, &d);
+		close(fd);
+		for(i = 0; i < n; i++){
+			p = esmprint("%s/%s", path, d[i].name);
+			if(d[i].qid.type & QTDIR)
+				rmtree(p);
+			else
+				remove(p);
+			free(p);
+		}
+		if(n > 0)
+			free(d);
+	}
+	remove(path);
+}
+
+static void
+tguard(void)
+{
+	Conv *c;
+	Guard *g;
+	char *top, *proj, *base, *a, *b, *mkf, *out, *out2, *res, *big;
+	int i;
+
+	top = esmprint("/tmp/claudetest.guard.%d", getpid());
+	proj = esmprint("%s/proj", top);
+	base = esmprint("%s/undo", top);
+	a = esmprint("%s/a.c", proj);
+	b = esmprint("%s/b.c", proj);
+	mkf = esmprint("%s/mkfile", proj);
+	out = esmprint("%s/other/x.c", top);
+	out2 = esmprint("%s/other/y.c", top);
+	mkparents(a);
+	mkparents(out);
+	big = emalloc(1001);
+	for(i = 0; i < 1000; i++)
+		big[i] = i % 20 == 19 ? '\n' : '0' + i/20;	/* 50 distinct lines */
+	big[1000] = '\0';
+	writefixture(a, big, 1000);
+	writefixture(out, "one two\n", 8);
+	writefixture(out2, "three\n", 6);
+
+	c = convnew("k", "m", 100, "s", nil);
+	g = guardnew(base, "t", testask, nil);
+	c->guard = g;
+	ok(guardroot(g, "relative") != nil, "guard: relative root refused");
+	ok(guardroot(g, "/") != nil, "guard: / as root refused");
+	ok(guardroot(g, out) != nil, "guard: file as root refused");
+	ok(guardroot(g, proj) == nil, "guard: root set");
+
+	/* ordinary work inside the project: no questions */
+	askanswer = Askno;
+	okrun(c, Areplace, a, "0000\n", "zzzz\n", 1, 0, "guard: edit in project");
+	okrun(c, Acreate, b, "new\n", "", 1, 0, "guard: new file in project");
+	okrun(c, Acreate, b, "new2\n", "", 1, 0, "guard: overwrite own file");
+	okrun(c, Adelete, b, "", "", 1, 0, "guard: delete own file");
+
+	/* destructive or outside: asked, and refusal changes nothing */
+	guardprompt(g);
+	okrun(c, Adelete, a, "", "", 0, 1, "guard: delete asks");
+	ok(exists(a), "guard: refused delete leaves the file");
+	ok(strncmp(asktext, "DELETE ", 7) == 0 && strstr(asktext, a) != nil,
+		"guard: question says what and where");
+	okrun(c, Acreate, a, "tiny\n", "", 0, 1, "guard: overwrite asks");
+	okrun(c, Areplace, out, "two", "2", 0, 1, "guard: edit outside asks");
+	okfile(out, "one two\n", "guard: refused edit changes nothing");
+	okrun(c, Acreate, mkf, "all:V:\n\techo hi\n", "", 0, 1, "guard: mkfile asks");
+	ok(strstr(asktext, "+ \techo hi") != nil, "guard: question shows the new text");
+	ok(!exists(mkf), "guard: refused mkfile not created");
+	{
+		char *dots;
+
+		dots = esmprint("%s/../other/x.c", proj);
+		okrun(c, Areplace, dots, "two", "2", 0, 1, "guard: .. does not escape");
+		free(dots);
+	}
+	okrun(c, Areplace, a, big + 40, "", 0, 1, "guard: gutting a file asks");
+	res = runone(c, Adelete, a, "", "");
+	ok(strstr(res, "because I said so") != nil, "guard: the model sees the reason");
+	free(res);
+	res = guardcreate(g, base, "x");
+	ok(res != nil, "guard: backups are off limits");
+	free(res);
+
+	/* mk arguments */
+	askanswer = Askno;
+	nask = 0;
+	ok(guardmk(g, proj, "") == nil && guardmk(g, proj, "clean all") == nil
+		&& nask == 0, "guard: plain mk runs");
+	res = guardmk(g, proj, "-f evil.mk");
+	ok(res != nil && nask == 0, "guard: mk -f refused outright");
+	free(res);
+	res = guardmk(g, proj, "'x -fevil.mk x'");
+	ok(res != nil && nask == 0, "guard: quotes do not hide -f");
+	free(res);
+	res = guardmk(g, proj, "CC=rm");
+	ok(res != nil && nask == 0, "guard: mk assignment refused outright");
+	free(res);
+	res = guardmk(g, proj, "install");
+	ok(res != nil && nask == 1, "guard: mk install asks");
+	free(res);
+
+	/* always covers the directory, for that reason only */
+	askanswer = Askalways;
+	guardprompt(g);
+	okrun(c, Areplace, out, "two", "2", 1, 1, "guard: always");
+	askanswer = Askno;
+	okrun(c, Areplace, out2, "three", "3", 1, 0, "guard: always covers siblings");
+	okrun(c, Adelete, out2, "", "", 0, 1, "guard: always for edits is not for deletes");
+
+	/* undo takes back one prompt at a time, newest first */
+	askanswer = Askyes;
+	guardprompt(g);
+	okrun(c, Adelete, out, "", "", 1, 1, "guard: approved delete");
+	okrun(c, Acreate, b, "b\n", "", 1, 0, "guard: create for undo");
+	res = guardchanges(g);
+	ok(strstr(res, "deleted ") != nil && strstr(res, "created ") != nil,
+		"guard: changes listed");
+	free(res);
+	ok(guardundo(g, 0) == nil, "guard: undo delete");
+	okfile(out, "one 2\n", "guard: deleted file is back");
+	ok(!exists(b), "guard: created file is gone");
+	ok(guardundo(g, 0) == nil, "guard: undo the prompt before");
+	okfile(out, "one two\n", "guard: first edit undone");
+	okfile(out2, "three\n", "guard: second edit undone");
+
+	/* somebody else's change is not thrown away */
+	writefixture(a, "mine\n", 5);
+	res = guardundo(g, 0);
+	ok(res != nil && strstr(res, "changed since") != nil, "guard: undo sees a conflict");
+	free(res);
+	okfile(a, "mine\n", "guard: conflicting undo changes nothing");
+	ok(guardundo(g, 1) == nil, "guard: forced undo");
+	okfile(a, big, "guard: original back");
+	res = guardundo(g, 0);
+	ok(res != nil, "guard: nothing left to undo");
+	free(res);
+
+	/* off: no questions, still backed up */
+	g->off = 1;
+	askanswer = Askno;
+	guardprompt(g);
+	okrun(c, Adelete, a, "", "", 1, 0, "guard off: delete not asked about");
+	ok(guardundo(g, 0) == nil && exists(a), "guard off: still undoable");
+
+	convfree(c);
+	rmtree(top);
+	free(asktext);
+	asktext = nil;
+	free(big);
+	free(top);
+	free(proj);
+	free(base);
+	free(a);
+	free(b);
+	free(mkf);
+	free(out);
+	free(out2);
+}
+
+/* --- claude.c: search_files, and the failed-edit loop breaker --- */
+
+static void
+tsearch(void)
+{
+	char *top, *a, *b, *res, *want;
+
+	top = esmprint("/tmp/claudetest.search.%d", getpid());
+	a = esmprint("%s/a.c", top);
+	b = esmprint("%s/sub/b", top);
+	mkparents(b);
+	writefixture(a, "int x;\nfoo(1); foo(2);\n\nFoo(3);", 31);
+	writefixture(b, "foo(\0", 5);
+
+	res = toolsearch(nil, top, "foo(", "");
+	want = esmprint("%s:2: foo(1); foo(2);\n", a);
+	okstr(res, want, "search: one line per matching line, literal, no binaries");
+	free(res);
+	free(want);
+	res = toolsearch(nil, a, "foo(3", "true");
+	want = esmprint("%s:4: Foo(3);\n", a);
+	okstr(res, want, "search: ignore case, unterminated last line");
+	free(res);
+	free(want);
+	res = toolsearch(nil, top, "nowhere", "");
+	ok(strncmp(res, "no matches", 10) == 0, "search: no matches");
+	free(res);
+	res = toolsearch(nil, top, "", "");
+	ok(strncmp(res, "error", 5) == 0, "search: empty pattern refused");
+	free(res);
+	rmtree(top);
+	free(top);
+	free(a);
+	free(b);
+}
+
+static void
+teditfails(void)
+{
+	ToolCall t[3];
+
+	memset(t, 0, sizeof t);
+	t[0].type = Areplace;
+	t[0].result = "error: old_str not found";
+	t[0].next = &t[1];
+	t[1].type = Aread;
+	t[1].result = "text";
+	t[1].next = &t[2];
+	t[2].type = Acreate;
+	t[2].result = "error: not done";
+	ok(editfails(t, 0) == 2, "editfails: reads in between do not reset");
+	ok(editfails(t, 3) == 5, "editfails: carries across rounds");
+	t[2].result = "created x";
+	ok(editfails(t, 4) == 0, "editfails: a success resets");
+	ok(!toollimiterr("stopped: 5 file changes in a row failed or were refused"),
+		"editfails: not auto-continued");
+}
+
 void
 threadmain(int argc, char **argv)
 {
@@ -3244,6 +3601,7 @@ threadmain(int argc, char **argv)
 	trepairresults();
 	tbuildreq();
 	tcompact();
+	tthinking();
 	tpathhash();
 	tsbuf();
 	terrs();
@@ -3278,6 +3636,9 @@ threadmain(int argc, char **argv)
 	tresponsesstream();
 	tstripforeign();
 	tjsondel();
+	tguard();
+	tsearch();
+	teditfails();
 
 	if(nfail > 0){
 		fprint(2, "%d of %d tests FAILED\n", nfail, nrun);

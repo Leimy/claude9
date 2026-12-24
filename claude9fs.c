@@ -41,6 +41,16 @@ enum {
 	Qbaseurl,
 	Qadvisor,
 	Qrequests,
+	/*
+	 * The approval tree, reached only by attaching with the
+	 * name "approve" (see okread).  Every type from Qok on
+	 * belongs to it, and its sid field is the session's id
+	 * plus one, or 0 for all sessions.
+	 */
+	Qok,
+	Qokpending,
+	Qokctl,
+	Qokchanges,
 };
 
 #define QPATH(sid, type)	((uvlong)(sid)<<8 | (type))
@@ -118,6 +128,36 @@ static char *namepath = "/mnt/names/name";
 static Session *sessions;
 static int nextsid;
 static QLock sessionlk;
+
+/*
+ * Questions waiting for the user (see guardask).  asklk guards
+ * the list, every field of its entries, and the two defaults,
+ * and is a leaf lock.
+ */
+typedef struct Ask Ask;
+struct Ask {
+	int id;
+	int sid;
+	char *name;	/* session name */
+	char *text;
+	int seen;	/* some client has read it */
+	int answer;	/* -1 until answered */
+	char *reason;
+	Ask *next;
+};
+
+enum {
+	Asktimeout = 20,	/* seconds for a client to read a question */
+};
+
+static Ask *asks;
+static int nextask = 1;
+static QLock asklk;
+static char *defroot;	/* project directory of new sessions, or nil */
+static int defguardoff;
+
+static int guardask(void*, char*, char**);
+static char* undobase(void);
 
 /*
  * Prompt gates.  A session with gated set takes the gate for its
@@ -518,7 +558,7 @@ static Session*
 newsession(char *want)
 {
 	Session *s, *dup;
-	char *name, *skills;
+	char *name, *skills, *base, *dir;
 	char buf[32];
 
 	qlock(&skillslk);
@@ -567,6 +607,16 @@ newsession(char *want)
 	s->conv = convnew(provkey(defprov), defmodel, defmaxtokens, defsysprompt, skills);
 	s->conv->prov = defprov;
 	s->conv->maxrounds = defmaxrounds;
+	base = undobase();
+	dir = esmprint("%ld.%d.%s", time(0), s->id, s->name);
+	s->conv->guard = guardnew(base, dir, guardask, s);
+	free(base);
+	free(dir);
+	qlock(&asklk);
+	s->conv->guard->off = defguardoff;
+	if(defroot != nil)
+		guardroot(s->conv->guard, defroot);
+	qunlock(&asklk);
 	s->streamrz.l = &s->streamlk;
 	s->streamdone = 1;
 	s->next = sessions;
@@ -681,6 +731,88 @@ streamcb(char *chunk, void *aux)
 	Session *s;
 	s = aux;
 	streamappend(s, chunk, strlen(chunk));
+}
+
+/* where sessions keep the old versions of files they change */
+static char*
+undobase(void)
+{
+	char *home, *s;
+
+	home = getenv("home");
+	s = esmprint("%s/lib/claude9.undo", home != nil ? home : "/tmp");
+	free(home);
+	return s;
+}
+
+/*
+ * Guard.ask: queue a question and wait for the answer.  Called
+ * from a prompt's worker or one of its tool procs, never from
+ * the srv loop, so sleeping here holds up only that prompt.  It
+ * polls because it must also notice a cancel, and because a
+ * question nobody reads has to fail instead of hanging: a
+ * script driving the files directly has no one to ask.  Once a
+ * client has read the question it waits as long as it takes.
+ */
+static int
+guardask(void *aux, char *text, char **reasonp)
+{
+	Session *s;
+	Ask *a, **pp;
+	char *line, *nl;
+	long t0;
+	int r;
+
+	s = aux;
+	a = emallocz(sizeof *a, 1);
+	a->sid = s->id;
+	a->name = estrdup(s->name);
+	a->text = estrdup(text);
+	a->answer = -1;
+	qlock(&asklk);
+	a->id = nextask++;
+	for(pp = &asks; *pp != nil; pp = &(*pp)->next)
+		;
+	*pp = a;
+	qunlock(&asklk);
+
+	nl = strchr(text, '\n');
+	line = estrdup(text);
+	if(nl != nil)
+		line[nl - text] = '\0';
+	streamappend(s, "\n[needs approval: ", strlen("\n[needs approval: "));
+	streamappend(s, line, strlen(line));
+	streamappend(s, "]\n", 2);
+	free(line);
+
+	t0 = time(0);
+	for(;;){
+		qlock(&asklk);
+		if(a->answer >= 0)
+			break;
+		if(s->conv->cancel){
+			a->answer = Askno;
+			a->reason = estrdup(Cancelmsg);
+			break;
+		}
+		if(!a->seen && time(0) - t0 > Asktimeout){
+			a->answer = Askno;
+			a->reason = estrdup("no client is attached to approve it");
+			break;
+		}
+		qunlock(&asklk);
+		sleep(200);
+	}
+	for(pp = &asks; *pp != a; pp = &(*pp)->next)
+		;
+	*pp = a->next;
+	r = a->answer;
+	*reasonp = a->reason;
+	qunlock(&asklk);
+	free(a->name);
+	free(a->text);
+	free(a);
+	return r;
 }
 
 /*
@@ -1188,7 +1320,7 @@ rdctl(Session *s)
 	char *think, *advisor, *text;
 	Msg *m;
 	long nmsg, nbytes;
-	int nexch;
+	int nexch, guardoff;
 
 	nmsg = 0;
 	for(m = s->conv->msgs; m != nil; m = m->next)
@@ -1206,6 +1338,9 @@ rdctl(Session *s)
 	nexch = convnexchanges(s->conv);
 	think = thinkingtext(s->conv);
 	advisor = rdadvisor(s);
+	qlock(&s->conv->guard->lk);
+	guardoff = s->conv->guard->off;
+	qunlock(&s->conv->guard->lk);
 	text = esmprint(
 		"name %s\n"
 		"parent %s\n"
@@ -1223,7 +1358,8 @@ rdctl(Session *s)
 		"baseurl %s\n"
 		"advisor %s\n"
 		"gate %d\n"
-		"reqlog %d\n",
+		"reqlog %d\n"
+		"guard %s\n",
 		s->name,
 		s->parent != nil && s->parent[0] != '\0' ? s->parent : "-",
 		s->conv->model,
@@ -1240,7 +1376,8 @@ rdctl(Session *s)
 		s->conv->baseurl != nil ? s->conv->baseurl : "-",
 		advisor,
 		s->gated,
-		s->conv->logreqs);
+		s->conv->logreqs,
+		guardoff ? "off" : "on");
 	free(think);
 	free(advisor);
 	return text;
@@ -1445,9 +1582,236 @@ doreloadskills(void)
 	qunlock(&skillslk);
 }
 
+/*
+ * The approval tree.  "mount /srv/claude dir approve/NAME"
+ * gives one session's, "approve" alone every session's:
+ *
+ *	pending		the oldest unanswered question, or empty.
+ *			First line "id N", second "session NAME",
+ *			the rest is the text to show.  Never blocks.
+ *	ctl		allow N; always N; deny N [reason];
+ *			guard on|off; root DIR ("-" for none);
+ *			undo [force] (one session only)
+ *	changes		what undo would take back, newest first
+ *
+ * With all sessions, root and guard also set the default for
+ * sessions created later.
+ *
+ * It is a separate attach because the model writes files
+ * itself: answers must not be reachable from the namespace the
+ * tools run in.  The normal tree has no path to this one, and
+ * claudetalk mounts it only in short-lived namespaces of its
+ * own.  (An mk recipe could still mount it: mk is not confined.)
+ */
+static struct {
+	char *name;
+	int type;
+	int mode;
+} okfiles[] = {
+	{ "pending",	Qokpending,	0444 },
+	{ "ctl",	Qokctl,		0222 },
+	{ "changes",	Qokchanges,	0444 },
+};
+
+static int
+okgen(int i, Dir *d, void *aux)
+{
+	int sid;
+
+	sid = (int)(uintptr)aux;
+	if(i < 0 || i >= nelem(okfiles))
+		return -1;
+	filldir(d, (Qid){QPATH(sid, okfiles[i].type), 0, QTFILE},
+		okfiles[i].name, okfiles[i].mode);
+	return 0;
+}
+
+/* sid here is the qid's: session id plus one, 0 for all */
+static char*
+pendingtext(int sid)
+{
+	Ask *a;
+	char *s;
+
+	s = nil;
+	qlock(&asklk);
+	for(a = asks; a != nil; a = a->next)
+		if(a->answer < 0 && (sid == 0 || a->sid == sid-1)){
+			a->seen = 1;
+			s = esmprint("id %d\nsession %s\n%s", a->id, a->name, a->text);
+			break;
+		}
+	qunlock(&asklk);
+	return s != nil ? s : estrdup("");
+}
+
+static char*
+changestext(int sid)
+{
+	Session *s;
+	char *text;
+
+	s = sid > 0 ? sessget(sid-1) : nil;
+	if(s == nil)
+		return estrdup("");
+	text = guardchanges(s->conv->guard);
+	sessput(s);
+	return text;
+}
+
+static void
+okread(Req *r, int type, int sid)
+{
+	Faux *fa;
+
+	if(type == Qok){
+		dirread9p(r, okgen, (void*)(uintptr)sid);
+		respond(r, nil);
+		return;
+	}
+	fa = r->fid->aux;
+	/* one snapshot per open, so a long one reads back whole */
+	if(fa->graphbuf == nil){
+		if(type == Qokpending)
+			fa->graphbuf = pendingtext(sid);
+		else if(type == Qokchanges)
+			fa->graphbuf = changestext(sid);
+		else{
+			respond(r, "permission denied");
+			return;
+		}
+	}
+	readstr(r, fa->graphbuf);
+	respond(r, nil);
+}
+
+static char*
+okanswer(int sid, int answer, char *arg)
+{
+	Ask *a;
+	char *reason;
+	int id;
+
+	reason = strchr(arg, ' ');
+	if(reason != nil)
+		*reason++ = '\0';
+	if(!strictint(arg, &id))
+		return "expected a question id";
+	qlock(&asklk);
+	for(a = asks; a != nil; a = a->next)
+		if(a->id == id && a->answer < 0 && (sid == 0 || a->sid == sid-1))
+			break;
+	if(a != nil){
+		a->answer = answer;
+		if(reason != nil)
+			a->reason = estrdup(reason);
+	}
+	qunlock(&asklk);
+	return a != nil ? nil : "no such question";
+}
+
+/* returns nil or a malloc'd error */
+static char*
+okctl(int sid, char *cmd)
+{
+	Session *s;
+	char *arg, *err;
+	int off;
+
+	arg = strchr(cmd, ' ');
+	if(arg != nil)
+		*arg++ = '\0';
+	else
+		arg = "";
+	err = nil;
+	if(strcmp(cmd, "allow") == 0)
+		err = okanswer(sid, Askyes, arg);
+	else if(strcmp(cmd, "always") == 0)
+		err = okanswer(sid, Askalways, arg);
+	else if(strcmp(cmd, "deny") == 0)
+		err = okanswer(sid, Askno, arg);
+	else if(strcmp(cmd, "guard") == 0){
+		if(strcmp(arg, "on") == 0)
+			off = 0;
+		else if(strcmp(arg, "off") == 0)
+			off = 1;
+		else
+			return estrdup("guard: expected on or off");
+		if(sid == 0){
+			qlock(&asklk);
+			defguardoff = off;
+			qunlock(&asklk);
+		}
+		qlock(&sessionlk);
+		for(s = sessions; s != nil; s = s->next)
+			if(sid == 0 || s->id == sid-1){
+				qlock(&s->conv->guard->lk);
+				s->conv->guard->off = off;
+				qunlock(&s->conv->guard->lk);
+			}
+		qunlock(&sessionlk);
+	}else if(strcmp(cmd, "root") == 0){
+		if(sid == 0){
+			Guard *g;
+
+			/* check it on a scratch guard before keeping it */
+			g = guardnew("/tmp", "x", nil, nil);
+			err = guardroot(g, arg);
+			if(err == nil){
+				qlock(&asklk);
+				free(defroot);
+				defroot = g->root != nil ? estrdup(g->root) : nil;
+				qunlock(&asklk);
+			}
+			guardfree(g);
+		}else if((s = sessget(sid-1)) != nil){
+			err = guardroot(s->conv->guard, arg);
+			sessput(s);
+		}else
+			err = "session gone";
+	}else if(strcmp(cmd, "undo") == 0){
+		if(arg[0] != '\0' && strcmp(arg, "force") != 0)
+			return estrdup("undo: expected nothing or force");
+		s = sid > 0 ? sessget(sid-1) : nil;
+		if(s == nil)
+			return estrdup("undo: attach to one session (approve/NAME)");
+		/* holding lk keeps a prompt from starting under the undo */
+		qlock(&s->lk);
+		if(s->busy)
+			err = estrdup("session busy");
+		else
+			err = guardundo(s->conv->guard, arg[0] != '\0');
+		qunlock(&s->lk);
+		sessput(s);
+		return err;
+	}else
+		err = "unknown command";
+	return err != nil ? estrdup(err) : nil;
+}
+
 static void
 fsattach(Req *r)
 {
+	Session *s;
+	char *a;
+
+	a = r->ifcall.aname;
+	if(a != nil && strncmp(a, "approve", 7) == 0
+	&& (a[7] == '\0' || a[7] == '/')){
+		r->fid->qid = (Qid){QPATH(0, Qok), 0, QTDIR};
+		if(a[7] == '/'){
+			s = sessgetname(a+8);
+			if(s == nil){
+				respond(r, "no such session");
+				return;
+			}
+			r->fid->qid.path = QPATH(s->id+1, Qok);
+			sessput(s);
+		}
+		r->ofcall.qid = r->fid->qid;
+		respond(r, nil);
+		return;
+	}
 	r->fid->qid = (Qid){Qroot, 0, QTDIR};
 	r->ofcall.qid = r->fid->qid;
 	respond(r, nil);
@@ -1476,6 +1840,14 @@ fswalk1(Fid *fid, char *name, Qid *qid)
 		*qid = (Qid){QPATH(s->id, Qsess), 0, QTDIR};
 		sessput(s);
 		return nil;
+	}
+	if(type == Qok){
+		for(i = 0; i < nelem(okfiles); i++)
+			if(strcmp(name, okfiles[i].name) == 0){
+				*qid = (Qid){QPATH(QSID(path), okfiles[i].type), 0, QTFILE};
+				return nil;
+			}
+		return "not found";
 	}
 	if(type == Qsess){
 		int sid;
@@ -1508,6 +1880,14 @@ fsstat(Req *r)
 
 	if(path == Qroot){
 		filldir(&r->d, (Qid){Qroot, 0, QTDIR}, "/", DMDIR|0555);
+		respond(r, nil);
+		return;
+	}
+	if(type >= Qok){
+		if(type == Qok)
+			filldir(&r->d, r->fid->qid, "/", DMDIR|0555);
+		else
+			okgen(type - Qok - 1, &r->d, (void*)(uintptr)sid);
 		respond(r, nil);
 		return;
 	}
@@ -1910,6 +2290,11 @@ fsread(Req *r)
 	sid = QSID(path);
 
 	fa = r->fid->aux;	/* always set by fsopen */
+
+	if(type >= Qok){
+		okread(r, type, sid);
+		return;
+	}
 
 	if(path == Qroot){
 		dirread9p(r, rootgen, nil);
@@ -2424,6 +2809,7 @@ doprompt(Req *r, Session *s, char *data)
 	free(s->lasterror);
 	s->lasterror = nil;
 	convappend(s->conv, msgnew(Muser, data, nil));
+	guardprompt(s->conv->guard);
 	free(data);
 	autocont = s->autocont;
 	gate = nil;
@@ -2693,6 +3079,19 @@ fswrite(Req *r)
 		return;
 	}
 
+	if(type >= Qok){
+		if(type == Qokctl)
+			err = okctl(sid, data);
+		else
+			err = estrdup("permission denied");
+		free(data);
+		if(err == nil)
+			r->ofcall.count = r->ifcall.count;
+		respond(r, err);
+		free(err);
+		return;
+	}
+
 	s = sessget(sid);
 	if(s == nil){
 		free(data);
@@ -2789,7 +3188,8 @@ static void
 usage(void)
 {
 	fprint(2, "usage: %s [-K skillsdir] [-n namepath] [-s srvname] [-m mtpt] "
-		"[-M model] [-P provider] [-t maxtokens] [-r maxrounds]\n", argv0);
+		"[-M model] [-P provider] [-t maxtokens] [-r maxrounds] "
+		"[-w projectdir] [-U]\n", argv0);
 	threadexitsall("usage");
 }
 
@@ -2825,6 +3225,17 @@ threadmain(int argc, char **argv)
 		arg = EARGF(usage());
 		if(!strictint(arg, &defmaxtokens) || defmaxtokens <= 0)
 			usage();
+		break;
+	case 'w':
+		arg = EARGF(usage());
+		arg = okctl(0, esmprint("root %s", arg));
+		if(arg != nil){
+			fprint(2, "%s: -w: %s\n", argv0, arg);
+			threadexitsall("root");
+		}
+		break;
+	case 'U':
+		defguardoff = 1;
 		break;
 	case 'r':
 		arg = EARGF(usage());

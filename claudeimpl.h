@@ -27,6 +27,7 @@ enum {
 	Amk,
 	Awebsearch,
 	Awebfetch,
+	Asearch,
 
 	Maxargs = 4,	/* max parameters per tool */
 };

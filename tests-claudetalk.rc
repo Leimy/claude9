@@ -26,9 +26,10 @@ tmp=/tmp/claudetalk.test.$pid
 mkdir -p $tmp/sess
 sed -n -e '/^fn setget /,/^}/p' -e '/^fn applybaseurl /,/^}/p' \
 	-e '/^fn effortcmd /,/^}/p' -e '/^fn reqlogcmd /,/^}/p' \
-	-e '/^fn requestscmd /,/^}/p' -e '/^fn docmd /,/^}/p' $src > $tmp/fns
+	-e '/^fn requestscmd /,/^}/p' -e '/^fn yolocmd /,/^}/p' \
+	-e '/^fn docmd /,/^}/p' $src > $tmp/fns
 . $tmp/fns
-for(f in setget applybaseurl effortcmd reqlogcmd requestscmd docmd){
+for(f in setget applybaseurl effortcmd reqlogcmd requestscmd yolocmd docmd){
 	if(! whatis $f >/dev/null >[2]/dev/null){
 		echo 'FAIL: could not extract fn '$f' from '$src >[1=2]
 		rm -rf $tmp
@@ -197,6 +198,17 @@ out=`{applybaseurl http://flag:1/v1 >[2=1]}
 baseurlfile
 check '-b does not clobber an existing baseurl' $"got 'http://other:1234/v1/chat/completions'
 check '-b on a set baseurl says so' $"out 'baseurl already set: http://other:1234/v1/chat/completions (use /baseurl to change)'
+
+# --- /yolo is /guard inverted.  guardcmd needs a server, so stub it.
+fn guardcmd { echo guard $* }
+out=`{docmd /yolo >[2=1]}
+check '/yolo turns the guard off' $"out 'guard off'
+out=`{docmd /yolo on >[2=1]}
+check '/yolo on turns the guard off' $"out 'guard off'
+out=`{docmd /yolo off >[2=1]}
+check '/yolo off turns the guard on' $"out 'guard on'
+out=`{docmd /yolo maybe >[2=1]}
+check '/yolo maybe prints usage' $"out 'usage: /yolo [on|off] (on: never ask before file changes)'
 
 rm -rf $tmp
 if(! ~ $#nfail 0){

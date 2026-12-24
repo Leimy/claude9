@@ -77,6 +77,7 @@ esmprint(char *fmt, ...)
  */
 static int anthropicheaders(int, Conv*);
 static Json* anthropicbuildreq(Conv*);
+static int anthropicquirk(Conv*, char*);
 static Reply* anthropicreadstream(Conv*, Biobuf*, Usage*,
 	void (*)(char*, void*), void*);
 
@@ -87,7 +88,7 @@ static Provider providers[] = {
 	  anthropicheaders,
 	  anthropicbuildreq,
 	  anthropicreadstream,
-	  nil },
+	  anthropicquirk },
 	{ "openai",
 	  "https://api.openai.com/v1/chat/completions",
 	  "https://api.openai.com/v1/models",
@@ -228,7 +229,8 @@ static Tooldef tools[] = {
 			"16 files, 1 MiB total.", Pedits }}},
 
 	{ Adelete, "delete_file",
-		"Delete a file.",
+		"Delete a file.  Only for files that should no longer "
+		"exist; never as a step in changing or rewriting one.",
 		{{ "path", "File path to delete" }}},
 
 	{ Aread, "read_file",
@@ -246,6 +248,17 @@ static Tooldef tools[] = {
 		"List the contents of a directory. "
 		"Returns one entry per line.",
 		{{ "path", "Directory path to list" }}},
+
+	{ Asearch, "search_files",
+		"Find text in files: searches one file, or every text file "
+		"below a directory, and returns path:line: text for each "
+		"matching line.  The pattern is a literal string, not a "
+		"regular expression.  Use this to find where something is "
+		"defined or used; never use an edit tool or web_search for "
+		"that.",
+		{{ "path", "File or directory to search" },
+		 { "pattern", "Literal text to find, within one line" },
+		 { "ignore_case", "Ignore case (default false)", Pbool, 1 }}},
 
 	{ Amanpage, "read_man_page",
 		"Read a Plan 9 manual page. Returns the formatted man page "
@@ -265,9 +278,10 @@ static Tooldef tools[] = {
 		"'path' parameter is the directory to run mk in (an "
 		"empty string means the current directory).  The "
 		"'targets' parameter is a space-separated list of mk "
-		"targets and/or arguments (e.g. \"\", \"clean\", "
-		"\"clean all\"); empty means the default "
-		"target.  Output is truncated if it grows very large.",
+		"targets (e.g. \"\", \"clean\", \"clean all\"); empty means "
+		"the default target.  -f and VAR=value are refused, and "
+		"unusual targets such as install need the user's approval.  "
+		"Output is truncated if it grows very large.",
 		{{ "path", "Directory to run mk in (empty for current directory)" },
 		 { "targets", "Space-separated mk targets/args, or empty for the default target" }}},
 
@@ -492,6 +506,14 @@ static char *defaultsysprompt =
 	"Do not claim that a supplied tool is unavailable after you have used it. "
 	"Use only ASCII characters in your responses.\n"
 	"\n"
+	"Changing files\n"
+	"--------------\n"
+	"Use search_files to find text; do not probe with an edit.  "
+	"If an edit does not match, re-read that region and copy it "
+	"exactly; never delete or recreate a file to get around it.  "
+	"Some changes need the user's approval.  If one is refused, "
+	"do not look for another way to do it: say so and ask.\n"
+	"\n"
 	"Checking your work\n"
 	"------------------\n"
 	"You have an 'mk' tool that runs mk(1) in a given "
@@ -595,6 +617,7 @@ convfree(Conv *c)
 	free(c->reqlog.s);
 	free(c->basesys);
 	free(c->sysprompt);
+	guardfree(c->guard);
 	free(c);
 }
 
@@ -665,6 +688,48 @@ convinputbytes(Conv *c)
 	return n;
 }
 
+/*
+ * Stop sending the thinking blocks now in the history.  The API
+ * ties each one's signature to the conversation before it, and
+ * rejects the whole request if that has changed; leaving the
+ * blocks out is allowed.  The messages are only marked, and
+ * neutralmessages does the stripping, because the quirk hook
+ * calls this mid-round, when a ctl read may be walking rawjson.
+ * Returns the number of messages newly marked.
+ */
+static int
+dropthinking(Conv *c)
+{
+	Msg *m;
+	int n;
+
+	n = 0;
+	for(m = c->msgs; m != nil; m = m->next){
+		if(m->rawjson == nil || m->nothink)
+			continue;
+		if(strstr(m->rawjson, "\"type\":\"thinking\"") == nil
+		&& strstr(m->rawjson, "\"type\":\"redacted_thinking\"") == nil)
+			continue;
+		m->nothink = 1;
+		n++;
+	}
+	return n;
+}
+
+/*
+ * Recover from "Invalid `signature` in `thinking` block",
+ * whatever caused it: resend without the old blocks.  Retries
+ * only if that changes the request.
+ */
+static int
+anthropicquirk(Conv *c, char *err)
+{
+	if(err == nil || strstr(err, "signature") == nil
+	|| strstr(err, "thinking") == nil)
+		return 0;
+	return dropthinking(c) > 0;
+}
+
 int
 convcompact(Conv *c, int keep)
 {
@@ -714,6 +779,7 @@ convcompact(Conv *c, int keep)
 	}
 	c->msgs = cut;
 	/* tail is unchanged: we only removed from the front */
+	dropthinking(c);
 	return dropped;
 }
 
@@ -879,6 +945,30 @@ striptextblocks(Json *content)
 	}
 	content->nitem = keep;
 	return keep;
+}
+
+/* Remove thinking blocks from a content array, in place; see dropthinking. */
+static void
+stripthinking(Json *content)
+{
+	Json *block;
+	char *btype;
+	int i, keep;
+
+	if(content->type != Jarray)
+		return;
+	keep = 0;
+	for(i = 0; i < content->nitem; i++){
+		block = content->items[i];
+		btype = jstr(block, "type");
+		if(btype != nil && (strcmp(btype, "thinking") == 0
+		|| strcmp(btype, "redacted_thinking") == 0)){
+			jsonfree(block);
+			continue;
+		}
+		content->items[keep++] = block;
+	}
+	content->nitem = keep;
 }
 
 /*
@@ -1195,8 +1285,11 @@ neutralmessages(Conv *c)
 		 * reject.  This also recovers a conversation that
 		 * was wedged by an earlier build of this program.
 		 */
-		if(content != nil)
+		if(content != nil){
 			striptextblocks(content);
+			if(m->nothink)
+				stripthinking(content);
+		}
 		/*
 		 * A raw content array can end up empty (e.g. an
 		 * assistant turn whose only text blocks were empty
@@ -2579,7 +2672,7 @@ editreport(Fmt *f, Edit *e, Editfile *ef, int batch, int last, long *budget)
  * run and no parent directories are created.
  */
 static char*
-editapply(Edit *ed, int ne, int batch)
+editapply(Guard *g, Edit *ed, int ne, int batch)
 {
 	Editfile files[Batchmaxfiles], *ef;
 	Edit *e, *e2;
@@ -2721,6 +2814,20 @@ editapply(Edit *ed, int ne, int batch)
 	}
 
 	/*
+	 * Ask about and back up every file before writing any.  This
+	 * may wait for the user, so it comes before the recheck.
+	 */
+	for(j = 0; j < nf; j++){
+		ef = &files[j];
+		if(ef->len == ef->origlen
+		&& memcmp(ef->data, ef->original, ef->len) == 0)
+			continue;
+		answer = guardedit(g, ef->path, ef->original, ef->data);
+		if(answer != nil)
+			goto out;
+	}
+
+	/*
 	 * Recheck every original before the first write: another
 	 * writer may have changed a file since it was read.  No
 	 * lock covers the window between here and installation.
@@ -2753,6 +2860,7 @@ editapply(Edit *ed, int ne, int batch)
 		if(!ef->changed)
 			continue;
 		err = installfile(ef->path, ef->data, ef->len);
+		guarddone(g, ef->path);
 		if(err != nil){
 			if(batch && ncommit > 0){
 				answer = esmprint("%s; %d earlier file(s) in this batch "
@@ -2797,7 +2905,7 @@ out:
 }
 
 static char*
-toolreplace(char *path, char *oldstr, char *newstr, char *allarg)
+toolreplace(Guard *g, char *path, char *oldstr, char *newstr, char *allarg)
 {
 	Edit e;
 	int all;
@@ -2810,7 +2918,7 @@ toolreplace(char *path, char *oldstr, char *newstr, char *allarg)
 	e.old = oldstr;
 	e.new = newstr;
 	e.all = all;
-	return editapply(&e, 1, 0);
+	return editapply(g, &e, 1, 0);
 }
 
 /*
@@ -2818,7 +2926,7 @@ toolreplace(char *path, char *oldstr, char *newstr, char *allarg)
  * editapply.  The strings stay owned by the parsed JSON.
  */
 static char*
-toolbatchreplace(char *spec)
+toolbatchreplace(Guard *g, char *spec)
 {
 	Edit ed[Batchmaxedits];
 	Json *edits, *edit, *v;
@@ -2848,7 +2956,7 @@ toolbatchreplace(char *spec)
 		}
 		ed[i].all = all;
 	}
-	answer = editapply(ed, edits->nitem, 1);
+	answer = editapply(g, ed, edits->nitem, 1);
 	jsonfree(edits);
 	return answer;
 }
@@ -3502,13 +3610,151 @@ toolwebfetch(Conv *c, char *url)
 }
 
 /*
+ * search_files: a literal-text grep.  Literal because what a
+ * model searches for is usually code ("playsound("), which as a
+ * regular expression would mean something else or not compile.
+ * Empty files are skipped: in a synthetic tree that is what
+ * files that could block a read look like.
+ */
+enum {
+	Searchmaxhits = 200,
+	Searchmaxfiles = 5000,
+	Searchmaxdepth = 16,
+	Searchmaxfile = 4*1024*1024,
+	Searchmaxline = 200,
+};
+
+typedef struct Search Search;
+struct Search {
+	Conv *c;
+	Fmt f;
+	char *pat;
+	int icase;
+	int nhit;
+	int nfile;
+};
+
+static int
+searchfull(Search *s)
+{
+	return s->nhit >= Searchmaxhits || s->nfile >= Searchmaxfiles
+		|| cancelled(s->c);
+}
+
+static void
+searchfile(Search *s, char *path)
+{
+	char *data, *p, *m, *b, *e, *prev;
+	long n, ln, w;
+	int fd, trunc;
+
+	fd = open(path, OREAD);
+	if(fd < 0)
+		return;
+	data = readfilen(fd, Searchmaxfile, &trunc, &n);
+	close(fd);
+	if(data == nil)
+		return;
+	s->nfile++;
+	if(strlen(data) != n){
+		free(data);	/* binary */
+		return;
+	}
+	ln = 1;
+	prev = data;
+	for(p = data; !searchfull(s); p = e + 1){
+		m = s->icase ? cistrstr(p, s->pat) : strstr(p, s->pat);
+		if(m == nil)
+			break;
+		for(b = m; b > data && b[-1] != '\n'; b--)
+			;
+		e = strchr(m, '\n');
+		if(e == nil)
+			e = data + n;
+		ln += countnl(prev, b - prev);
+		prev = b;
+		w = e - b;
+		if(w > Searchmaxline)
+			w = Searchmaxline;
+		fmtprint(&s->f, "%s:%ld: ", path, ln);
+		fmtbytes(&s->f, b, w);
+		fmtprint(&s->f, "%s\n", w < e - b ? " [...]" : "");
+		s->nhit++;
+		if(*e == '\0')
+			break;
+	}
+	free(data);
+}
+
+static void
+searchdir(Search *s, char *path, int depth)
+{
+	Dir *d;
+	char *p;
+	long i, n;
+	int fd;
+
+	fd = open(path, OREAD);
+	if(fd < 0)
+		return;
+	n = dirreadall(fd, &d);
+	close(fd);
+	for(i = 0; i < n && !searchfull(s); i++){
+		p = esmprint("%s%s%s", path, strcmp(path, "/") == 0 ? "" : "/",
+			d[i].name);
+		if(d[i].qid.type & QTDIR){
+			if(depth < Searchmaxdepth && strcmp(d[i].name, ".git") != 0)
+				searchdir(s, p, depth + 1);
+		}else if(d[i].length > 0 && d[i].length < Searchmaxfile)
+			searchfile(s, p);
+		free(p);
+	}
+	if(n > 0)
+		free(d);
+}
+
+static char*
+toolsearch(Conv *c, char *path, char *pat, char *icase)
+{
+	Search s;
+	Dir *d;
+
+	memset(&s, 0, sizeof s);
+	s.c = c;
+	s.pat = pat;
+	s.icase = boolarg(icase);
+	if(s.icase < 0)
+		return esmprint("error: ignore_case must be true or false, not '%s'", icase);
+	if(pat == nil || pat[0] == '\0' || strchr(pat, '\n') != nil)
+		return esmprint("error: pattern must be non-empty and within one line");
+	if(path == nil || path[0] == '\0')
+		path = ".";
+	d = dirstat(path);
+	if(d == nil)
+		return esmprint("error: %s: %r", path);
+	fmtstrinit(&s.f);
+	if(d->qid.type & QTDIR)
+		searchdir(&s, path, 0);
+	else if(d->length > 0)
+		searchfile(&s, path);
+	free(d);
+	if(s.nhit == 0)
+		fmtprint(&s.f, "no matches for '%s' in %s (%d files searched)",
+			pat, path, s.nfile);
+	if(searchfull(&s))
+		fmtprint(&s.f, "[stopped after %d matches in %d files; "
+			"narrow the path or pattern]", s.nhit, s.nfile);
+	return fmtstrflush(&s.f);
+}
+
+/*
  * Execute a tool call. Returns result string (caller frees).
  * args[] is in Tooldef param order: args[0] is the path.
  */
 static char*
 exectool(Conv *c, ToolCall *tc)
 {
-	char *path;
+	char *path, *res;
 
 	/*
 	 * Once a prompt is cancelled, no further tool starts.  The
@@ -3521,18 +3767,32 @@ exectool(Conv *c, ToolCall *tc)
 	path = tc->args[0];
 	switch(tc->type){
 	case Acreate:
-		return toolcreate(path, tc->args[1]);
+		res = guardcreate(c->guard, path, tc->args[1]);
+		if(res != nil)
+			return res;
+		res = toolcreate(path, tc->args[1]);
+		guarddone(c->guard, path);
+		return res;
 
 	case Areplace:
-		return toolreplace(path, tc->args[1], tc->args[2], tc->args[3]);
+		return toolreplace(c->guard, path, tc->args[1], tc->args[2], tc->args[3]);
 
 	case Abatchreplace:
-		return toolbatchreplace(path);
+		return toolbatchreplace(c->guard, path);
 
 	case Adelete:
+		res = guarddelete(c->guard, path);
+		if(res != nil)
+			return res;
 		if(remove(path) < 0)
-			return esmprint("error: remove %s: %r", path);
-		return esmprint("deleted %s", path);
+			res = esmprint("error: remove %s: %r", path);
+		else
+			res = esmprint("deleted %s", path);
+		guarddone(c->guard, path);
+		return res;
+
+	case Asearch:
+		return toolsearch(c, path, tc->args[1], tc->args[2]);
 
 	case Aread:
 		return toolreadfile(path, tc->args[1], tc->args[2]);
@@ -3544,6 +3804,9 @@ exectool(Conv *c, ToolCall *tc)
 		return toolman(path);
 
 	case Amk:
+		res = guardmk(c->guard, path, tc->args[1]);
+		if(res != nil)
+			return res;
 		return toolmk(path, tc->args[1]);
 
 	case Awebsearch:
@@ -3650,8 +3913,12 @@ runmarker(ToolCall *tc, void (*cb)(char*, void*), void *aux)
 	int i, j, n, seen;
 
 	if(tc->type != Abatchreplace){
-		snprint(marker, sizeof marker, "\n[running %s %s]\n",
-			tc->name, tc->args[0]);
+		if(tc->type == Asearch || tc->type == Amk && tc->args[1][0] != '\0')
+			snprint(marker, sizeof marker, "\n[running %s %s: %s]\n",
+				tc->name, tc->args[0], tc->args[1]);
+		else
+			snprint(marker, sizeof marker, "\n[running %s %s]\n",
+				tc->name, tc->args[0]);
 		cb(marker, aux);
 		return;
 	}
@@ -4634,6 +4901,34 @@ cancelerr(char *err)
 	return strstr(err, Cancelmsg) != nil;
 }
 
+/*
+ * Loop breaker.  A model that has lost track of a file tends to
+ * retry failing edits until the round cap, and then through
+ * every auto-continue.  Count consecutive failed file changes,
+ * carrying n from the previous round; reads and searches in
+ * between neither count nor reset it.
+ */
+enum {
+	Maxeditfails = 5,
+};
+
+static int
+editfails(ToolCall *tc, int n)
+{
+	for(; tc != nil; tc = tc->next)
+		switch(tc->type){
+		case Acreate:
+		case Areplace:
+		case Abatchreplace:
+		case Adelete:
+			if(tc->result != nil && strncmp(tc->result, "error:", 6) == 0)
+				n++;
+			else
+				n = 0;
+		}
+	return n;
+}
+
 char*
 claudeconverse(Conv *c, Usage *usage,
 	void (*cb)(char*, void*), void *aux, char **errp)
@@ -4641,7 +4936,7 @@ claudeconverse(Conv *c, Usage *usage,
 	Reply *r;
 	ToolCall *tc;
 	char *resultjson, *alltext, marker[256], errbuf[ERRMAX];
-	int round, ntext, maxrounds, lastpaused;
+	int round, ntext, maxrounds, lastpaused, nfail;
 	Fmt f;
 
 	if(errp != nil)
@@ -4655,6 +4950,7 @@ claudeconverse(Conv *c, Usage *usage,
 	 */
 	maxrounds = c->maxrounds > 0 ? c->maxrounds : Defmaxrounds;
 	lastpaused = 0;
+	nfail = 0;
 
 	for(round = 0; round < maxrounds; round++){
 		/*
@@ -4749,7 +5045,21 @@ claudeconverse(Conv *c, Usage *usage,
 		convappend(c, msgnew(Muser, "", resultjson));
 		free(resultjson);
 
+		nfail = editfails(r->tools, nfail);
 		replyfree(r);
+		if(nfail >= Maxeditfails && !c->cancel){
+			/* resumable, like the round cap, but never auto-continued */
+			snprint(marker, sizeof marker, "stopped: %d file changes "
+				"in a row failed or were refused", nfail);
+			if(errp != nil)
+				*errp = estrdup(marker);
+			if(cb != nil){
+				cb("\n[", aux);
+				cb(marker, aux);
+				cb("]\n", aux);
+			}
+			return fmtstrflush(&f);
+		}
 	}
 
 	/*

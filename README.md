@@ -23,8 +23,9 @@ of the system in the usual Plan 9 way.
 
 **claude9fs gives the model the ability to read, write, edit,
 and delete files on your machine.**  When you write to `prompt`,
-claude9fs runs a tool loop in which Claude can call any of the
-following tools without asking you for confirmation each time:
+claude9fs runs a tool loop in which the model can call the
+following tools.  Risky file changes ask you first (see Approvals
+and Undo); everything else runs unprompted:
 
 - `create_file` - create or overwrite a file at any path the
   process can write to.
@@ -35,6 +36,7 @@ following tools without asking you for confirmation each time:
 - `read_file` - read any file the process can read, whole or
   by line range.
 - `list_directory` - list any directory the process can read.
+- `search_files` - find literal text in a file or tree.
 - `delete_file` - remove a file at any path the process can
   write to.
 - `web_search` - have claude9fs itself issue an outbound HTTP
@@ -102,8 +104,10 @@ that writes a mkfile and then "checks the build" has run
 whatever it likes.  The system prompt forbids using mk for
 anything but compilation, but a prompt is policy, not a
 mechanism - prompt-injected input can argue the model out of
-it.  The only real boundary is the namespace the server runs
-in.
+it.  Approvals narrow this (mk arguments are checked, and edits to
+mkfiles and `.rc` files ask) but do not close it: a recipe can run
+a program the model just wrote.  The only real boundary is the
+namespace the server runs in.
 
 ### Recommendations
 
@@ -130,6 +134,139 @@ in.
   see exactly what each tool does.
 - For a stronger boundary, run the whole thing as a dedicated
   user whose only file permissions are on the project tree.
+
+## Approvals and Undo
+
+This protects against a model's mistakes.  It is not a sandbox:
+paths are compared by name, and mk recipes are not confined.
+
+### What asks
+
+Each session has a project directory.  Inside it, creating files and
+editing them runs without asking.  These ask first:
+
+- changing anything outside the project, or running mk there;
+- deleting a file or replacing it wholesale with `create_file`,
+  unless this session created it and nobody has changed it since;
+- an edit that removes more than half of a file (400 bytes and up);
+- creating or editing a build file or script (`*mkfile*`, `*.mk`,
+  `*.rc`), or anything in `.git`;
+- an mk target other than the default, `all`, `clean` and `tests`.
+
+mk's `-f`, `VAR=value`, and options other than `-a -e -i -k -n -s -t`
+are refused outright, since they let the model supply the commands.
+Reading is never restricted.  Sub-agent session files
+(`/mnt/claudesub`) and acme window files other than `event` are exempt.
+
+claudetalk shows the question, with a short diff, while the reply is
+running:
+
+	DELETE /usr/dave/work/asteroids/asteroids.c (41210 bytes)
+	  because it deletes something this session did not create
+	  (always = the same for /usr/dave/work/asteroids and below, this session)
+	[y]es  [n]o  [a]lways, or a one-line reason to refuse, then Enter:
+
+Anything else you type refuses, and the model is told your reason.
+Answers end at Enter, with no `^D`; a stray `^D` after one is ignored.
+`a` covers the listed reasons only, so allowing edits in a directory
+does not allow deletes there.  For a file directly in `$home` it
+covers that file alone.
+
+The project is claudetalk's current directory, or `-w dir`.  It may
+not be `$home` or above; started there, there is no project and every
+change asks.  Sub-agents get the same directory by default, and their
+questions appear in the same window.  All claudetalks sharing a
+sub-agent server share that default (the last one started sets it)
+and all of them see sub-agents' questions; the first answer counts.
+
+**A question nobody reads within 20 seconds is refused.**  Scripts and
+other clients that write `prompt` directly therefore need
+`claude9fs -w dir`, `claude9fs -U` (never ask), or the files below.
+
+### Undo
+
+Before a tool first changes a file in a prompt, the old contents are
+saved under `$home/lib/claude9.undo`.  If that fails, the change is not
+made.  In claudetalk:
+
+	/changes          files changed, newest prompt first
+	/undo             put back everything the newest prompt changed
+	/undo force       even if a file has changed since
+	/undo NAME        the same for a sub-agent session
+	/yolo             stop asking (backups continue); same as /guard off
+	/yolo off         ask again; same as /guard on
+
+`claudetalk -y` starts in yolo mode, and the prompt shows `YOLO` while
+it is on.  It covers changes anywhere you can write, not just in the
+project, and every session on the sub-agent server, including those of
+other claudetalks.  A new claudetalk without `-y` turns asking back on
+for that server.  Still refused in yolo mode: mk's `-f` and
+`VAR=value`, and changes to the backups themselves.
+
+Repeat `/undo` to go further back.  The version being undone is saved
+too, as `N.undone`.  Undo is per session and is lost when the session
+hangs up, but the files stay; `index` in each directory says which is
+which.  Nothing prunes them.  What an mk recipe does is not recorded.
+
+### Loop breaker
+
+Five failed or refused file changes in a row, across rounds, stop the
+prompt.  Auto-continue does not resume it; you can, by writing another
+prompt.
+
+### The approval files
+
+Questions and answers are served on a separate attach, so that the
+model, which can write files, cannot approve its own requests:
+
+	mount /srv/claude /n/ok approve/NAME    # one session
+	mount /srv/claude /n/ok approve         # all sessions
+
+	pending    the oldest question, or empty; never blocks.  Line 1 is
+	           "id N", line 2 "session NAME", then the text
+	ctl        allow N | always N | deny N [reason]
+	           root DIR | guard on|off | undo [force]
+	changes    what /changes prints
+
+**Do this only in a private namespace** (`rfork n`), as claudetalk
+does.  A claude9fs started later from a window with it mounted would
+inherit the mount, and its tools could reach it.  An mk recipe can
+also mount it; confining mk is planned.
+
+## Boxes: choosing what the model can see
+
+	cd project; claudetalk -S .     # sees this directory only
+
+For anything more, write a box file and edit it:
+
+	claudebox new foo               # makes $home/lib/claude9/box/foo
+	claudetalk -S foo
+
+	rw $home/work/foo               # may change it; the first is the project
+	ro $home/work/bar               # may read it
+	hide $home/work/foo/private     # looks empty
+	nokeys                          # blank the API keys
+	flags -P openai -M MODEL -b http://HOST:PORT/v1/chat/completions
+
+While it runs, from another window (a box cannot widen itself):
+
+	claudebox ls
+	claudebox ro /some/dir          # appears at once as $home/work/dir
+	claudebox rw /some/dir
+	claudebox drop dir
+	claudebox log
+
+Those changes last until the box exits; edit the box file to keep them.
+`hide` takes effect only at the start.  Approvals still apply inside,
+and undo backups go to the real `$home/lib/claude9.undo`.  The rest of
+`$home`, `/mnt`, `/n` and `/tmp` look empty; `/sys` and `/rc` are
+read-only.  A `-K` directory must be listed in the box file.
+
+Needs `mediator` and `nsmanager` installed, and the mediator source
+directory for `sandbox.rc` (`$cb_med`, default
+`/usr/dave/work/mediator`).  It guards against mistakes, not hostile
+code: the network, `#` devices and files reached through `/bin` are not
+closed off.  The comments in `claudebox` explain how it works.
 
 ## Building
 
@@ -175,6 +312,7 @@ OpenAI-compatible servers can be selected per session through the
 
 	claude9fs [-K skillsdir] [-n namepath] [-s srvname] [-m mtpt]
 	          [-M model] [-P provider] [-t maxtokens] [-r maxrounds]
+	          [-w projectdir] [-U]
 
 Flags:
 
@@ -186,6 +324,8 @@ Flags:
 	-P provider    default provider: anthropic, openai, or responses (default: anthropic)
 	-t maxtokens   positive default max tokens per round (default: 16384)
 	-r maxrounds   default tool-loop round cap per prompt (default: 20; see Tool Use)
+	-w projectdir  default project directory (default: none; see Approvals and Undo)
+	-U             never ask for approval; changes are still backed up
 
 When `-M` is omitted, the default model is `claude-opus-4-8` for
 Anthropic and `gpt-4o` for OpenAI (both `openai` and `responses`).
@@ -544,7 +684,7 @@ Known limitations:
 
 When you write to `prompt`, claude9fs runs the full tool loop:
 Claude has access to file tools (`create_file`, `replace_string`,
-`batch_replace`, `read_file`, `list_directory`, `delete_file`) and a few utility
+`batch_replace`, `read_file`, `list_directory`, `search_files`, `delete_file`) and a few utility
 tools (`read_man_page`, `mk`, `web_search`, `web_fetch`) which
 are executed automatically as part of the round, with results
 sent back to Claude until it produces a final response.
@@ -1282,14 +1422,18 @@ regular files are read.
 
 ## claudetalk - rc Shell Client
 
-	claudetalk [-d] [-g] [-a session] [-M model] [-P provider]
+	claudetalk [-S box|dir] [-d] [-g] [-y] [-a session] [-M model] [-P provider]
 	           [-t maxtokens] [-K skillsdir] [-n namepath] [-b baseurl]
+	           [-w projectdir]
 
 Flags:
 
 	-a name   attach to an existing named session (skip server startup)
+	-S box    run in a sandbox: a box file's name, or a directory (see Boxes);
+	          not with -a, -d or -g
 	-d        detach on exit: leave the session alive for later reattachment
 	-g        open claudegraph in a new window
+	-y        yolo: never ask before file changes (see Approvals and Undo)
 	-M model  default model (passed through to claude9fs)
 	-P name   default provider: anthropic, openai, or responses
 	-t n      positive default max tokens (passed through to claude9fs)
@@ -1297,6 +1441,8 @@ Flags:
 	-n path   name-server path (passed through to claude9fs)
 	-b url    set the session's endpoint override (baseurl) at startup;
 	          applied only if the session does not already have one
+	-w dir    project directory (default: the current directory; see
+	          Approvals and Undo).  Does not restart the servers
 
 When starting a new session without `-a`, supplying any server option
 (`-M`, `-P`, `-t`, `-K`, or `-n`) replaces already-posted main and
@@ -1348,6 +1494,10 @@ file in the background while writing to `prompt`.
 	/autocontinue [n]  enable auto-continue on max_tokens (default 3)
 	/noautocontinue    disable auto-continue
 	/maxrounds [n]     set the tool-loop round cap (default 20; no n = default)
+	/changes [name]    list files changed, newest prompt first
+	/undo [force] [name]  put back what the newest prompt changed
+	/guard on|off      ask before risky file changes (default on)
+	/yolo [off]        same as /guard off (/yolo off: /guard on)
 	/reloadskills  re-read the skills directory (all live sessions)
 	/graph         open claudegraph in a new window
 	/detach        keep session alive on exit (can reattach later)
@@ -1485,11 +1635,13 @@ can also drive them from rc without claudetalk:
 	claude.c       conversation engine, tools, webfs transport, Anthropic provider
 	openai.c       OpenAI Chat Completions-compatible provider
 	responses.c    OpenAI Responses API provider
+	guard.c        file-change policy, backups and undo
 	claude.h       shared public data structures and declarations
 	claudeimpl.h   internal provider/tool interfaces
 	json.c/json.h  JSON parser, serializer, and types
 	claude9fs.c    9P filesystem and session server
 	claudetalk     rc interactive client and server bootstrap
+	claudebox      rc wrapper that runs claudetalk in a mediator sandbox
 	claudegraph.c  libdraw viewer for the live session graph
 	tests.c        pure-logic and provider request/stream tests
 	               (mk tests, then ./tests)

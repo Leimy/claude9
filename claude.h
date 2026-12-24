@@ -72,6 +72,59 @@ struct Sbuf {
 	int cap;
 };
 
+/*
+ * File-change policy, backups and undo for one session; see
+ * guard.c, which owns every field.  A nil Guard* means no
+ * policy and no backups (the unit tests' default).
+ */
+typedef struct Ckpt Ckpt;
+struct Ckpt {
+	int group;	/* prompt that made the change */
+	char *path;
+	int existed;	/* before: 0 no, 1 file, 2 directory */
+	ulong mode;
+	char *file;	/* saved contents; nil if there were none */
+	int touched;	/* the tool ran; the rest is valid */
+	int exists;	/* after */
+	Qid qid;
+	vlong length;
+	Ckpt *next;	/* older */
+};
+
+typedef struct Grant Grant;
+struct Grant {
+	int bits;	/* reasons no longer asked about */
+	char *dir;
+	int exact;	/* dir itself only, not what is below */
+	Grant *next;
+};
+
+/* answers from Guard.ask */
+enum {
+	Askno,
+	Askyes,
+	Askalways,
+};
+
+typedef struct Guard Guard;
+struct Guard {
+	QLock lk;
+	int off;	/* do not ask; still back up */
+	char *root;	/* project directory, nil if none */
+	char *base;
+	char *dir;
+	int seq;
+	int group;
+	Ckpt *ckpts;	/* newest first */
+	Grant *grants;
+	/*
+	 * Put text to the user and wait.  May set *reason (malloc'd)
+	 * when refusing.  Called with no lock held.
+	 */
+	int (*ask)(void *aux, char *text, char **reason);
+	void *aux;
+};
+
 typedef struct Msg Msg;
 typedef struct Conv Conv;
 typedef struct Usage Usage;
@@ -80,6 +133,8 @@ struct Msg {
 	int role;
 	char *text;
 	char *rawjson;		/* raw JSON content array, nil for plain text */
+	int nothink;		/* leave rawjson's thinking blocks out of requests;
+				 * see dropthinking in claude.c */
 	Msg *next;
 };
 
@@ -157,6 +212,7 @@ struct Conv {
 			 * prompt starts and moves it to the session's
 			 * requests file when the prompt ends). */
 	int nreqlog;	/* requests recorded in reqlog */
+	Guard *guard;	/* file-change policy; nil = none.  Freed by convfree */
 	char *basesys;	/* sysprompt before skills are appended */
 	char *sysprompt;	/* basesys + current skills: what's actually sent */
 	Msg *msgs;
@@ -198,7 +254,8 @@ void	convappend(Conv *c, Msg *m);
  * next real user turn.  Cutting only on exchange boundaries
  * keeps every tool_use paired with its tool_result and leaves
  * the history starting on a user turn, which is what the API
- * requires.
+ * requires.  Thinking blocks in what survives are no longer
+ * sent: their signatures cover the history that was dropped.
  *
  * keep must be >= 1; the most recent exchange is never
  * dropped.  Returns the number of messages removed (0 if the
@@ -296,6 +353,22 @@ int	providercount(void);	/* valid indexes are 0..providercount()-1 */
  * should skip it rather than print the same ids twice.
  */
 int	providerhasmodels(int prov);
+
+/*
+ * guard.c.  The check functions return nil to go ahead or a
+ * malloc'd error for the model; all accept a nil Guard.
+ */
+Guard*	guardnew(char *base, char *name, int (*ask)(void*, char*, char**), void *aux);
+void	guardfree(Guard *g);
+char*	guardroot(Guard *g, char *dir);	/* static error or nil */
+void	guardprompt(Guard *g);
+char*	guardcreate(Guard *g, char *path, char *data);
+char*	guardedit(Guard *g, char *path, char *old, char *new);
+char*	guarddelete(Guard *g, char *path);
+char*	guardmk(Guard *g, char *dir, char *args);
+void	guarddone(Guard *g, char *path);
+char*	guardchanges(Guard *g);
+char*	guardundo(Guard *g, int force);
 
 /* emalloc wrappers: succeed or sysfatal */
 void*	emalloc(ulong n);

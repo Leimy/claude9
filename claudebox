@@ -1,0 +1,415 @@
+#!/bin/rc -b
+# claudebox - run claudetalk where it sees only the directories you list
+#
+#	claudetalk -S .			this directory only; no setup
+#	claudebox new [name]		write a box file for this directory
+#	claudetalk -S name [flags]	run in the box that file describes
+#
+# From another window, while it runs (the box sees it at once):
+#	claudebox ls			running boxes and what they can see
+#	claudebox [-b box] ro dir [as]	let the box read dir
+#	claudebox [-b box] rw dir [as]	let the box change dir
+#	claudebox [-b box] drop dir	take it away again
+#	claudebox [-b box] log		every request the box has made
+#	claudebox [-b box] stop		remove a dead box's services
+# -b is needed only when several boxes are running.
+#
+# Box files are $home/lib/claude9/box/NAME, one item per line:
+#	rw dir [as]	may change it; the first is the project
+#	ro dir [as]	may read it
+#	hide path	looks empty, even inside an rw or ro directory
+#	flags ...	claudetalk flags, e.g. -P openai -M model -b url
+#	nokeys		blank the API keys (for keyless local servers)
+# $home is expanded, # starts a comment, names cannot contain blanks.
+# "as" names a directory whose last element clashes with another's.
+#
+# Everything listed appears as $home/work/NAME, NAME being the last
+# element of its path, and also at its real path unless that is below
+# $home/work.  Directories added while running appear only as
+# $home/work/NAME.  The rest of $home, and /mnt /n /tmp, look empty;
+# /sys and /rc are read-only.
+#
+# How: the mediator (a 9P server, see its README) exports the listed
+# directories and checks permissions on every request; its sandbox.rc
+# hides everything else; claudetalk and its servers run inside.
+# hide works by putting an empty stand-in over the path in the
+# mediator's own namespace, which the box cannot reach.  That is also
+# why hide cannot be changed while the box runs.
+#
+# This guards against mistakes, not hostile code: the network, '#'
+# devices, and programs reached through /bin are still there.
+
+rfork e
+
+if(~ $#cb_med 0)
+	cb_med=/usr/dave/work/mediator
+cb_files=$home/lib/claude9/box
+
+fn cbusage {
+	echo 'usage: claudetalk -S box|dir [flags]
+       claudebox new [name]
+       claudebox ls
+       claudebox [-b box] ro|rw dir [as]
+       claudebox [-b box] drop dir
+       claudebox [-b box] log|stop' >[1=2]
+	exit usage
+}
+
+fn cbclean {
+	rm -f /srv/box.$cb_name.fs /srv/box.$cb_name.ctl
+}
+
+cb_started=0
+fn cbfail {
+	echo 'claudebox: '$"* >[1=2]
+	if(~ $cb_started 1)
+		cbclean
+	exit fail
+}
+
+fn cbmed { nsmanager -s box.$cb_name.ctl $* }
+
+# names of the boxes posted in /srv
+fn cbboxes {
+	ls -p /srv | awk '/^box\..*\.ctl$/ { print substr($0, 5, length($0) - 8) }'
+}
+
+# "name perms dir" for each directory a box can see now
+fn cbgrants {
+	cbmed list | awk '$3 == "state=active" {
+		sub(/^perm=/, "", $4)
+		sub(/^src=/, "", $7)
+		print $1, $4, $7
+	}'
+}
+
+# choose the box a command is for
+fn cbpick {
+	if(~ $#cb_name 0){
+		cb_name=`{cbboxes}
+		if(~ $#cb_name 0)
+			cbfail 'no box is running'
+		if(! ~ $#cb_name 1)
+			cbfail 'several boxes are running, use -b with one of: '$"cb_name
+	}
+	if(! test -e /srv/box.$cb_name.ctl)
+		cbfail 'no running box called '$cb_name
+}
+
+# cbcheck dir other...: refuse a directory that would undo the others.
+# A nested pair would be reachable both ways, so the looser one wins.
+fn cbcheck {
+	cb_new=$1
+	shift
+	if(~ $cb_new / || ~ $home $cb_new $cb_new/*)
+		cbfail $cb_new' would expose all of '$home
+	for(cb_o in $*){
+		if(~ $cb_new $cb_o)
+			cbfail $cb_new' is listed twice'
+		if(~ $cb_new $cb_o/* || ~ $cb_o $cb_new/*)
+			cbfail $cb_new' and '$cb_o' overlap; list only one of them'
+	}
+}
+
+# cbgrant verb dir name
+fn cbgrant {
+	cb_perm=r
+	if(~ $1 rw)
+		cb_perm=rwcd
+	if(! cbmed grant $3 $2 $cb_perm >/dev/null)
+		cbfail 'cannot add '$2' as '$3' (name already used?  see "as")'
+}
+
+# cbwhere dir name: set cb_at to where the box sees dir
+fn cbwhere {
+	switch($1){
+	case $home/work $home/work/*
+		cb_at=$home/work/$2
+	case *
+		cb_at=$1
+	}
+}
+
+# the box file without comments
+fn cbread {
+	sed -e 's/#.*//' -e 's;\$home;'$home';g' $cb_spec
+}
+
+# ---- claudebox new -------------------------------------------------
+
+fn cbnew {
+	cb_d=`{pwd}
+	cb_name=$1
+	if(~ $#cb_name 0)
+		cb_name=`{basename $cb_d}
+	cb_spec=$cb_files/$cb_name
+	if(test -e $cb_spec)
+		cbfail $cb_spec' already exists; edit that'
+	cbcheck $cb_d
+	mkdir -p $cb_files || cbfail 'cannot make '$cb_files
+	{
+		echo '# box "'$cb_name'": claudetalk -S '$cb_name
+		echo '# rw dir   may change it (the first one is the project)'
+		echo '# ro dir   may read it'
+		echo '# hide x   looks empty, even inside the directories above'
+		echo 'rw '$cb_d
+		echo '#ro $home/work/reference'
+		echo '#hide '$cb_d'/private'
+		echo
+		echo '# For a local model: blank the API keys and say where it is.'
+		echo '#nokeys'
+		echo '#flags -P openai -M MODEL -b http://HOST:PORT/v1/chat/completions'
+	} > $cb_spec
+	echo 'wrote '$cb_spec
+	echo 'edit it if you like, then: claudetalk -S '$cb_name
+}
+
+# ---- claudebox run (what claudetalk -S does) -----------------------
+
+fn cbrun {
+	cb_arg=$1
+	shift
+	cb_talk=()		# claudetalk flags
+	cb_hide=()
+	cb_nokeys=()
+
+	# A plain name is a box file if there is one; else a directory.
+	if(! ~ $cb_arg */* && test -f $cb_files/$cb_arg){
+		cb_name=$cb_arg
+		cb_spec=$cb_files/$cb_arg
+		cb_bad=`{cbread | awk '
+			NF == 0 || $1 == "flags" || $1 == "nokeys" { next }
+			$1 !~ /^(rw|ro|hide)$/ || NF < 2 || NF > 3 { print $1 }'}
+		if(! ~ $#cb_bad 0)
+			cbfail $cb_spec': bad line: '$cb_bad(1)' ...'
+		cb_want=`{cbread | awk '$1 == "rw" || $1 == "ro" {
+			sub(/\/+$/, "", $2)
+			n = split($2, e, "/")
+			print $1, $2, NF == 3 ? $3 : e[n]
+		}'}
+		cb_hide=`{cbread | awk '$1 == "hide" { print $2 }'}
+		cb_talk=`{cbread | awk '$1 == "flags" { for(i = 2; i <= NF; i++) print $i }'}
+		cb_nokeys=`{cbread | awk '$1 == "nokeys" { print; exit }'}
+	}
+	if not if(test -d $cb_arg){
+		cb_d=`{cd $cb_arg && pwd}
+		cb_name=`{basename $cb_d}
+		cb_want=(rw $cb_d $cb_name)
+	}
+	if not
+		cbfail 'no box file '$cb_files'/'$cb_arg' and no directory '$cb_arg
+	if(~ $#cb_want 0)
+		cbfail $cb_spec' lists no rw or ro directories'
+	cb_talk=($cb_talk $*)
+
+	# Check everything before starting anything.
+	for(cb_p in mediator nsmanager)
+		if(! test -x /bin/$cb_p)
+			cbfail 'no /bin/'$cb_p' (mk install in '$cb_med')'
+	if(! test -f $cb_med/sandbox.rc)
+		cbfail 'no '$cb_med'/sandbox.rc'
+	if(! test -d /mnt/web)
+		cbfail 'webfs is not mounted on /mnt/web'
+
+	# /sys and /rc come first, so that a directory listed below one
+	# of them ends up on top of it.
+	cb_verb=(ro ro)
+	cb_dir=(/sys /rc)
+	cb_id=(_sys _rc)
+	cb_user=()
+	cb_proj=()
+	while(! ~ $#cb_want 0){
+		cb_d=$cb_want(2)
+		if(! ~ $cb_d /* || ! test -d $cb_d)
+			cbfail $cb_d' is not a directory with a full path'
+		cbcheck $cb_d $cb_user
+		cb_user=($cb_user $cb_d)
+		cb_verb=($cb_verb $cb_want(1))
+		cb_dir=($cb_dir $cb_d)
+		cb_id=($cb_id $cb_want(3))
+		if(~ $#cb_proj 0 && ~ $cb_want(1) rw)
+			cb_proj=($cb_d $cb_want(3))
+		cb_want=$cb_want(4-)
+	}
+	for(cb_h in $cb_hide)
+		if(! ~ $cb_h /* || ! test -e $cb_h)
+			cbfail 'hide '$cb_h': no such full path'
+
+	# Skills and price tables; and the undo backups, which must
+	# outlive the box.
+	mkdir -p $home/lib/claude9 $home/lib/claude9.undo
+	cb_verb=($cb_verb ro rw)
+	cb_dir=($cb_dir $home/lib/claude9 $home/lib/claude9.undo)
+	cb_id=($cb_id _lib _undo)
+
+	if(test -e /srv/box.$cb_name.ctl){
+		if(cbmed list >/dev/null >[2]/dev/null)
+			cbfail 'box '$cb_name' is already running (if not: claudebox -b '$cb_name' stop)'
+	}
+	cbclean
+	mkdir -p /n/workspace /n/mediator || cbfail 'cannot make mount points in /n'
+
+	# The mediator copies its namespace from this subshell, stand-ins
+	# included.
+	cb_st=/tmp/claudebox.$cb_name
+	rm -rf $cb_st/empty $cb_st/emptyfile
+	mkdir -p $cb_st/empty $cb_st/med || cbfail 'cannot make '$cb_st
+	echo -n > $cb_st/emptyfile
+	chmod 444 $cb_st/emptyfile
+	cb_started=1
+	@{
+		rfork n
+		for(cb_h in $cb_hide){
+			cb_e=$cb_st/emptyfile
+			if(test -d $cb_h)
+				cb_e=$cb_st/empty
+			bind $cb_e $cb_h || exit hide
+		}
+		mediator -s box.$cb_name.fs -S box.$cb_name.ctl -d $cb_st/med -A claudetalk -I $cb_name
+	} || cbfail 'mediator did not start'
+
+	cb_i=($cb_id)
+	cb_v=($cb_verb)
+	for(cb_d in $cb_dir){
+		cbgrant $cb_v(1) $cb_d $cb_i(1)
+		if(! ~ $cb_i(1) _*){
+			cbwhere $cb_d $cb_i(1)
+			echo '  '$cb_v(1)' '$cb_at >[1=2]
+		}
+		cb_i=$cb_i(2-)
+		cb_v=$cb_v(2-)
+	}
+	for(cb_h in $cb_hide)
+		echo '  hidden '$cb_h >[1=2]
+	echo 'box '$cb_name': to add more from another window: claudebox -b '$cb_name' ro|rw dir' >[1=2]
+
+	# Outside $home, hide also covers paths no grant includes.
+	cb_mask=()
+	for(cb_h in $cb_hide)
+		if(! ~ $cb_h $home/* && test -d $cb_h)
+			cb_mask=($cb_mask -h $cb_h)
+
+	if(! ~ $#cb_nokeys 0){
+		ANTHROPIC_API_KEY=()
+		OPENAI_API_KEY=()
+	}
+	# the price tables are read-only in the box
+	CLAUDEPRICEFETCH=0
+
+	# DEL is for claudetalk.  This script and sandbox.rc (which
+	# inherits the handler) ignore it while they wait; "exec" is
+	# there because sandbox.rc runs the command from a subshell,
+	# and rc subshells die on DEL whatever the handler.
+	fn sigint { }
+
+	# -k /proc: claudetalk needs it to stop its approval helper.
+	rc $cb_med/sandbox.rc -s -b $cb_st -k /proc $cb_mask \
+		-p /mnt/web -d /mnt/claude -d /mnt/claudesub \
+		box.$cb_name.fs exec claudebox inside
+	cb_s=$status
+	cbclean
+	exit $cb_s
+}
+
+# ---- claudebox inside ----------------------------------------------
+# Runs in the finished sandbox, with the cb_ variables inherited: put
+# the directories at their real paths too, then become claudetalk.
+
+fn cbinside {
+	cb_i=($cb_id)
+	for(cb_d in $cb_dir){
+		cbwhere $cb_d $cb_i(1)
+		if(! ~ $cb_at $home/work/$cb_i(1)){
+			mkdir -p $cb_at || cbfail 'cannot make '$cb_at
+			bind -c $home/work/$cb_i(1) $cb_at || cbfail 'cannot bind '$cb_at
+		}
+		cb_i=$cb_i(2-)
+	}
+	if(! ~ $#cb_proj 0){
+		cbwhere $cb_proj
+		cd $cb_at || cbfail 'cannot enter '$cb_at
+		cb_talk=(-w $cb_at $cb_talk)
+	}
+	exec claudetalk $cb_talk
+}
+
+# ---- commands for a running box ------------------------------------
+
+# cbmore ro|rw dir [as]
+fn cbmore {
+	cbpick
+	if(! test -d $2)
+		cbfail 'no such directory: '$2
+	cb_d=`{cd $2 && pwd}
+	cb_n=$3
+	if(~ $#cb_n 0)
+		cb_n=`{basename $cb_d}
+	# the same directory under the same name is a change of permission
+	cb_have=`{cbgrants | awk -v 'n='$cb_n -v 'd='$cb_d '$1 == n && $3 == d { print $1 }'}
+	cbcheck $cb_d `{cbgrants | awk -v 'n='$cb_n -v 'd='$cb_d '$1 !~ /^_/ && !($1 == n && $3 == d) { print $3 }'}
+	if(! ~ $#cb_have 0)
+		cbmed revoke $cb_n >/dev/null
+	cbgrant $1 $cb_d $cb_n
+	echo 'box '$cb_name' now has '$1' '$home/work/$cb_n
+}
+
+# cbdrop dir-or-name
+fn cbdrop {
+	cbpick
+	cb_n=`{basename $1}
+	if(~ $cb_n _*)
+		cbfail 'the box needs '$cb_n
+	cbmed revoke $cb_n >/dev/null || cbfail 'box '$cb_name' has no '$cb_n
+	echo 'box '$cb_name' no longer has '$cb_n
+}
+
+fn cbls {
+	for(cb_name in `{cbboxes}){
+		echo $cb_name':'
+		cbgrants | awk '$1 !~ /^_/ {
+			print "  " ($2 ~ /w/ ? "rw" : "ro"), $3, "(" $1 ")"
+		}'
+	}
+}
+
+# ---- main ----------------------------------------------------------
+
+if(~ $1 inside){
+	cbinside
+	exit
+}
+cb_name=()
+if(~ $1 -b){
+	if(~ $#* 0 1 2)
+		cbusage
+	cb_name=$2
+	shift 2
+}
+cb_cmd=$1
+shift
+switch($"cb_cmd){
+case new
+	cbnew $*
+case run
+	if(~ $#* 0)
+		cbusage
+	cbrun $*
+case ls
+	cbls
+case ro rw
+	if(! ~ $#* 1 2)
+		cbusage
+	cbmore $cb_cmd $*
+case drop
+	if(! ~ $#* 1)
+		cbusage
+	cbdrop $1
+case log
+	cbpick
+	cbmed audit
+case stop
+	cbpick
+	cbclean
+case *
+	cbusage
+}

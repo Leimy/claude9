@@ -1,5 +1,9 @@
-#!/bin/rc
+#!/bin/rc -b
 # claudetalk - interactive Claude chat via claude9fs
+#
+# (-b: read the whole script before running it.  Otherwise rc is
+# still reading it at exit, and an mk install done meanwhile makes
+# it resume in the middle of the new version.)
 #
 # Bootstraps the full environment: starts a sub-agent claude9fs
 # (for sub-agent support), then the main claude9fs on top, so
@@ -8,10 +12,13 @@
 # start (rm /srv/claude /srv/claudesub to stop them); on exit
 # the session is hung up unless -d.
 #
-# usage: claudetalk [-d] [-g] [-a session] [-M model] [-P provider] [-t maxtokens] [-K skillsdir] [-n namepath] [-b baseurl]
+# usage: claudetalk [-S box|dir] [-d] [-g] [-y] [-a session] [-M model] [-P provider] [-t maxtokens] [-K skillsdir] [-n namepath] [-b baseurl] [-w projectdir]
+#   -S box|dir    run in a sandbox that sees only that directory, or
+#                 what the box file lists; see claudebox
 #   -a name       attach to existing session (skip server startup)
 #   -d            detach on exit: leave the session alive
 #   -g            also pop up a claudegraph window on the session graph
+#   -y            yolo: never ask before file changes (same as /yolo)
 #   -M model      default model for claude9fs
 #   -P provider   default provider for claude9fs (anthropic, openai, or
 #                 responses; anthropic needs $ANTHROPIC_API_KEY -- it has
@@ -27,6 +34,17 @@
 #   -b baseurl    set this session's endpoint override at startup (its baseurl,
 #                 applied only if the session does not already have one; the
 #                 same write /baseurl <url> performs)
+#   -w dir        project directory: the model edits freely below it and
+#                 asks before changing anything else.  Default: the
+#                 current directory, unless that is $home or above it,
+#                 in which case every change asks.
+#
+# Approvals: claude9fs asks before the model deletes or overwrites a
+# file it did not create, edits a mkfile or rc script, or changes
+# anything outside the project.  The question appears here while the
+# reply is running; answer y, n, a (always, for that directory), or
+# type a reason, which refuses and is passed on to the model.  Old
+# contents are kept in $home/lib/claude9.undo: see /changes and /undo.
 #
 # Interrupting: DEL used to hang up the session and exit.  It now
 # cancels the reply in progress and returns to the prompt with the
@@ -64,10 +82,37 @@
 
 rfork e
 
-flagfmt='a:attach session,d:detach,g:graph,M:model name,P:provider name,t:maxtokens n,K:skills dir,n:namepath path,b:baseurl url'
+flagfmt='S:sandbox box,a:attach session,d:detach,g:graph,y:yolo,M:model name,P:provider name,t:maxtokens n,K:skills dir,n:namepath path,b:baseurl url,w:workdir dir'
 if(! ifs=() eval `{aux/getflags $*}){
-	echo 'usage: claudetalk [-d] [-g] [-a session] [-M model] [-P provider] [-t maxtokens] [-K skillsdir] [-n namepath] [-b baseurl]' >[1=2]
+	echo 'usage: claudetalk [-S box|dir] [-d] [-g] [-y] [-a session] [-M model] [-P provider] [-t maxtokens] [-K skillsdir] [-n namepath] [-b baseurl] [-w projectdir]' >[1=2]
 	exit usage
+}
+
+# -S: claudebox builds the sandbox and runs claudetalk again inside
+# it, without -S and with the other flags given here.
+if(! ~ $#sandbox 0){
+	if(! ~ $#attach 0 || ~ $detach 1 || ~ $graph 1){
+		echo 'claudetalk: -a, -d and -g do not work with -S: its servers live and die with the box' >[1=2]
+		exit usage
+	}
+	boxflags=()
+	if(~ $yolo 1)
+		boxflags=(-y)
+	if(! ~ $#model 0)
+		boxflags=($boxflags -M $model)
+	if(! ~ $#provider 0)
+		boxflags=($boxflags -P $provider)
+	if(! ~ $#maxtokens 0)
+		boxflags=($boxflags -t $maxtokens)
+	if(! ~ $#skills 0)
+		boxflags=($boxflags -K $skills)
+	if(! ~ $#namepath 0)
+		boxflags=($boxflags -n $namepath)
+	if(! ~ $#baseurl 0)
+		boxflags=($boxflags -b $baseurl)
+	if(! ~ $#workdir 0)
+		boxflags=($boxflags -w $workdir)
+	exec claudebox run $sandbox $boxflags
 }
 
 mnt=/mnt/claude
@@ -211,15 +256,160 @@ if not {
 sess=$mnt/$n
 
 fn teardown {
-	if(! ~ $detach 1){
+	# runs twice on a normal exit (end of script, then sigexit)
+	if(! ~ $detach 1 && test -f $sess/ctl){
 		echo hangup > $sess/ctl >[2]/dev/null
 	}
 }
 
+# Approvals.  claude9fs serves its questions, and takes the
+# answers, on a separate attach ("approve", or "approve/NAME" for
+# one session) so that the model, which can write files, cannot
+# answer for you.  For the same reason that tree is mounted only
+# in private namespaces here, over the ordinary mount point, and
+# never in this shell's own: a claude9fs started later from this
+# window would inherit the mount and its tools could use it.
+#
+# Each function below starts a subshell, which must not run the
+# session teardown when it exits; hence the "fn sigexit".
+okfile=/tmp/claudetalk.$pid.ok
+okpid=()
+asked=()	# set if the last turn asked something; see the main loop
+
+# okctl srvname mountpoint attachname command...
+fn okctl {
+	@{
+		rfork ne
+		fn sigexit
+		okm=$2
+		mount /srv/$1 $okm $3 >[2]/dev/null || exit mount
+		test -f $okm/pending || exit 'no approvals'
+		shift 3
+		echo $"* > $okm/ctl
+	}
+}
+
+# okcat srvname mountpoint attachname file
+fn okcat {
+	@{
+		rfork ne
+		fn sigexit
+		mount /srv/$1 $2 $3 >[2]/dev/null || exit mount
+		test -f $2/pending || exit 'no approvals'
+		cat $2/$4
+	}
+}
+
+# Put the question in $okfile to the user; $1 is the approve
+# tree it came from.  Anything that is not a clear yes refuses:
+# text typed ahead while the reply was running lands here.
+fn okask {
+	echo > $okfile.asked
+	okid=`{sed -n '1s/^id //p' $okfile}
+	okname=`{sed -n '2s/^session //p' $okfile}
+	echo '' >[1=2]
+	if(! ~ $"okname $n)
+		echo 'sub-agent '$"okname' asks:' >[1=2]
+	sed 1,2d $okfile >[1=2]
+	okverb=()
+	for(oktry in 1 2 3){
+		if(~ $#okverb 0){
+			echo -n '[y]es  [n]o  [a]lways, or a one-line reason to refuse, then Enter: ' >[1=2]
+			okans=`{read </dev/cons}
+			switch($"okans){
+			case y Y yes
+				okverb=allow
+			case a A always
+				okverb=always
+			case n N no
+				okverb=deny
+				okans=()
+			case ''
+				;
+			case *
+				okverb=deny
+			}
+		}
+	}
+	if(~ $#okverb 0)
+		okverb=deny
+	if(! ~ $okverb deny)
+		okans=()
+	echo $okverb $okid $okans > $1/ctl >[2]/dev/null
+}
+
+# Runs in the background for the length of one turn, while the
+# foreground is blocked writing the prompt and so is not reading
+# the console.  Polls because it watches two servers at once.
+# It gets its own note group so stopapprover can kill it along
+# with a read(1) waiting on the console; $okfile.up says that has
+# happened, since before then the group is still claudetalk's.
+fn approver {
+	rfork nes
+	fn sigexit
+	fn sigint
+	echo > $okfile.up
+	mount /srv/$srvname $mnt approve/$n >[2]/dev/null
+	mount /srv/$subsrvname $submnt approve >[2]/dev/null
+	oktrees=()
+	for(okd in $mnt $submnt)
+		if(test -f $okd/pending)
+			oktrees=($oktrees $okd)
+	while(! ~ $#oktrees 0){
+		for(okd in $oktrees){
+			cat $okd/pending > $okfile >[2]/dev/null
+			if(test -s $okfile)
+				okask $okd
+		}
+		sleep 1
+	}
+}
+
+fn stopapprover {
+	if(! ~ $#okpid 0){
+		if(test -e /proc/$okpid/note){
+			if(test -f $okfile.up)
+				echo -n kill > /proc/$okpid/notepg
+			if not
+				echo -n kill > /proc/$okpid/note
+		}
+		okpid=()
+	}
+	if(test -f $okfile.asked)
+		asked=1
+	rm -f $okfile $okfile.up $okfile.asked
+}
+
+# Tell both servers where the model may work.  Sub-agents get it
+# as the default for sessions made from now on.  A reattached
+# session keeps the directory it had unless -w is given.
+if(~ $#attach 0 || ! ~ $#workdir 0){
+	rootgiven=$#workdir
+	if(~ $#workdir 0)
+		workdir=`{pwd}
+	if(! ~ $"workdir /*)
+		workdir=`{pwd}^/^$"workdir
+	if(okctl $srvname $mnt approve/$n root $workdir >[2]/dev/null){
+		okctl $subsrvname $submnt approve root $workdir >[2]/dev/null
+		echo 'project: '$"workdir' (changes outside it will ask)' >[1=2]
+	}
+	if not if(! ~ $rootgiven 0){
+		echo 'cannot use '$"workdir' as the project directory (it must exist and not contain $home), or claude9fs is too old' >[1=2]
+		teardown
+		exit workdir
+	}
+	if not {
+		okctl $subsrvname $submnt approve root - >[2]/dev/null
+		echo 'project: none, so every file change will ask (cd to a project first, or use -w dir)' >[1=2]
+	}
+}
+if(! okcat $srvname $mnt approve/$n pending >/dev/null >[2]/dev/null)
+	echo '*** this claude9fs has no approvals or undo: mk install, then rm /srv/claude /srv/claudesub ***' >[1=2]
+
 curmodel=`{cat $sess/model}
 curtokens=`{cat $sess/tokens}
 echo 'claude9 session '$n' - '$curmodel >[1=2]
-echo 'commands: /sessions /models /model [name] /provider [name] /baseurl [url] /advisor [setting] /tokens [n] /thinking [n] /effort [level] /reqlog [on|off] /requests [full] /clear /compact [n] /status /usage /autocontinue [n] /noautocontinue /maxrounds [n] /reloadskills /graph /detach /help /quit' >[1=2]
+echo 'commands: /sessions /models /model [name] /provider [name] /baseurl [url] /advisor [setting] /tokens [n] /thinking [n] /effort [level] /reqlog [on|off] /requests [full] /clear /compact [n] /status /usage /autocontinue [n] /noautocontinue /maxrounds [n] /changes /undo /guard [on|off] /yolo [off] /reloadskills /graph /detach /help /quit' >[1=2]
 echo 'type message, end with ^D to send.  DEL cancels a reply in progress (or discards what you are typing); /quit or ^D on an empty line exits' >[1=2]
 if(~ $detach 1)
 	echo 'detach mode: session will persist on exit (reattach with -a '$n')' >[1=2]
@@ -502,14 +692,18 @@ if(! ~ $"CLAUDEPRICEFETCH 0){
 	}
 }
 
-# Set ctx_bytes, ctx_exch, and ctx_h (bytes, human-readable) from
-# ctl.  Always leaves three usable words, even if the ctl read
-# fails (session hung up elsewhere, or an old server).
+# Set ctx_bytes, ctx_exch, ctx_h (bytes, human-readable), and
+# ctx_guard (on, off, or - if unknown) from ctl.  Always leaves
+# usable words, even if the ctl read fails (session hung up
+# elsewhere, or an old server).
 fn ctxstat {
 	ctx=`{awk '
 		$1 == "bytes" { b = $2 }
 		$1 == "exchanges" { e = $2 }
+		$1 == "guard" { g = $2 }
 		END {
+			if(g == "")
+				g = "-"
 			b += 0
 			e += 0
 			if(b >= 1000000)
@@ -518,13 +712,14 @@ fn ctxstat {
 				h = sprintf("%.0fK", b / 1000)
 			else
 				h = sprintf("%d", b)
-			printf "%.0f %d %s\n", b, e, h
+			printf "%.0f %d %s %s\n", b, e, h, g
 		}' $sess/ctl >[2]/dev/null}
-	if(! ~ $#ctx 3)
-		ctx=(0 0 '?')
+	if(! ~ $#ctx 4)
+		ctx=(0 0 '?' -)
 	ctx_bytes=$ctx(1)
 	ctx_exch=$ctx(2)
 	ctx_h=$ctx(3)
+	ctx_guard=$ctx(4)
 }
 
 # Re-arm the /compact nudge at the next multiple of warnbytes
@@ -825,6 +1020,74 @@ fn requestscmd {
 		}' $sess/requests >[1=2]
 }
 
+# /changes [subagent]: files changed, newest prompt first.
+# /undo [force] [subagent]: take back the newest prompt's changes.
+# With a name, both act on that session of the sub-agent server.
+fn oktarget {
+	if(~ $#* 0)
+		okt=($srvname $mnt approve/$n)
+	if not
+		okt=($subsrvname $submnt approve/$1)
+}
+
+fn changescmd {
+	oktarget $*
+	if(okcat $okt changes > $okfile){
+		if(test -s $okfile)
+			cat $okfile >[1=2]
+		if not
+			echo 'no file changes to undo' >[1=2]
+	}
+	if not
+		echo 'cannot read changes (no such session, or claude9fs too old)' >[1=2]
+	rm -f $okfile
+}
+
+fn undocmd {
+	uforce=()
+	if(~ $1 force){
+		uforce=force
+		shift
+	}
+	oktarget $*
+	# list first: undoing removes the entries
+	okcat $okt changes > $okfile
+	if(okctl $okt undo $uforce){
+		echo 'undid:' >[1=2]
+		awk 'NR == 1 { p = $2 } $2 == p { print "  " $0 }' $okfile >[1=2]
+	}
+	rm -f $okfile
+}
+
+# /guard on|off, for this session and every sub-agent.
+fn guardcmd {
+	if(~ $#* 1 && ~ $1 on off){
+		if(okctl $srvname $mnt approve/$n guard $1){
+			okctl $subsrvname $submnt approve guard $1
+			if(~ $1 off)
+				echo 'guard: off -- file changes anywhere will not ask, nor will sub-agents (still backed up: /undo; /yolo off to ask again)' >[1=2]
+			if not
+				echo 'guard: on' >[1=2]
+		}
+		if not
+			echo 'cannot change the guard (claude9fs too old?)' >[1=2]
+	}
+	if not
+		echo 'usage: /guard on|off (off: never ask; changes are still backed up)' >[1=2]
+}
+
+# /yolo [on|off]: the guard by its other name, the other way up.
+fn yolocmd {
+	switch($"*){
+	case '' on
+		guardcmd off
+	case off
+		guardcmd on
+	case *
+		echo 'usage: /yolo [on|off] (on: never ask before file changes)' >[1=2]
+	}
+}
+
 fn docmd {
 	cmd=$1
 	if(~ $cmd /clear){
@@ -840,14 +1103,18 @@ fn docmd {
 		shift
 		# Show size before and after so the user sees the effect.
 		before=`{awk '/^exchanges/{print $2}' $sess/ctl}
-		if(~ $#* 0)
-			echo 'compact' > $sess/ctl
-		if not
-			echo 'compact '$1 > $sess/ctl
-		after=`{awk '/^exchanges/{print $2}' $sess/ctl}
-		bytes=`{awk '/^bytes/{print $2}' $sess/ctl}
-		echo 'compacted: '$before' -> '$after' exchanges ('$bytes' input bytes)' >[1=2]
-		warnreset
+		keep=4
+		if(! ~ $#* 0)
+			keep=$1
+		if(echo 'compact '$keep > $sess/ctl){
+			after=`{awk '/^exchanges/{print $2}' $sess/ctl}
+			bytes=`{awk '/^bytes/{print $2}' $sess/ctl}
+			if(~ $"after $"before)
+				echo 'nothing dropped: there are '$"before' exchanges and this keeps the last '$keep' ('$"bytes' input bytes).  Try a smaller number, e.g. /compact 1, or /clear' >[1=2]
+			if not
+				echo 'compacted: '$"before' -> '$"after' exchanges ('$"bytes' input bytes)' >[1=2]
+			warnreset
+		}
 	}
 	if not if(~ $cmd /sessions){
 		# Sessions are the directories under $mnt; the root
@@ -939,6 +1206,22 @@ fn docmd {
 		shift
 		effortcmd $*
 	}
+	if not if(~ $cmd /changes){
+		shift
+		changescmd $*
+	}
+	if not if(~ $cmd /undo){
+		shift
+		undocmd $*
+	}
+	if not if(~ $cmd /guard){
+		shift
+		guardcmd $*
+	}
+	if not if(~ $cmd /yolo){
+		shift
+		yolocmd $*
+	}
 	if not if(~ $cmd /reqlog){
 		shift
 		reqlogcmd $*
@@ -1010,6 +1293,14 @@ fn docmd {
 		echo '  /autocontinue [n]  auto-continue on max_tokens (default 3)' >[1=2]
 		echo '  /noautocontinue   disable auto-continue' >[1=2]
 		echo '  /maxrounds [n]  tool-loop round cap per prompt (default 20; no n = default)' >[1=2]
+		echo '  /changes [name]  list files changed, newest prompt first' >[1=2]
+		echo '  /undo [force] [name]  put back the files the newest prompt changed;' >[1=2]
+		echo '                 repeat for the prompt before.  force: even if a file' >[1=2]
+		echo '                 has changed since.  name: a sub-agent session.' >[1=2]
+		echo '                 What an mk recipe did is not recorded.' >[1=2]
+		echo '  /guard on|off  ask before risky file changes (default on)' >[1=2]
+		echo '  /yolo [off]    same as /guard off (/yolo off: /guard on); the -y' >[1=2]
+		echo '                 flag starts that way.  Backups and /undo still work' >[1=2]
 		echo '  /reloadskills  re-read the skills directory (all sessions)' >[1=2]
 		echo '  /graph         open a claudegraph window on all live sessions' >[1=2]
 		echo '  /detach        keep session alive on exit' >[1=2]
@@ -1061,6 +1352,7 @@ fn docmd {
 # Read user input preserving newlines and whitespace.
 msgfile=/tmp/claudetalk.$pid
 fn cleanup {
+	stopapprover
 	rm -f $msgfile
 }
 
@@ -1093,6 +1385,14 @@ fn sigint {
 	}
 }
 
+# The sub-agent server outlives claudetalk and remembers the guard
+# setting for new sessions, so a new claudetalk always sets it:
+# yolo must not carry over from the last run.
+if(~ $yolo 1)
+	guardcmd off
+if not if(~ $#attach 0)
+	okctl $subsrvname $submnt approve guard on >[2]/dev/null
+
 # rc has no break: the loop runs until a quit/EOF path sets done=1.
 done=0
 while(~ $done 0){
@@ -1110,10 +1410,13 @@ while(~ $done 0){
 	# [size] is the history every request resends (see ctxstat;
 	# ctx_h is always one word, so the concatenation is safe).
 	ctxstat
+	yolotag=''
+	if(~ $ctx_guard off)
+		yolotag=' YOLO'
 	if(~ $curprov anthropic)
-		prompt=$curmodel/$curtokens' ['$ctx_h']> '
+		prompt=$curmodel/$curtokens' ['$ctx_h']'$yolotag'> '
 	if not
-		prompt=$curprov'!'$curmodel/$curtokens' ['$ctx_h']> '
+		prompt=$curprov'!'$curmodel/$curtokens' ['$ctx_h']'$yolotag'> '
 	echo -n $prompt >[1=2]
 
 	cat > $msgfile
@@ -1124,15 +1427,28 @@ while(~ $done 0){
 		echo '' >[1=2]
 		echo '(input discarded)' >[1=2]
 	}
-	if not if(! test -s $msgfile)
-		done=1		# ^D on an empty line
-	if not {
-		# read first line for command detection
-		first=`{sed 1q $msgfile}
-		if(~ $#first 0)
+	if not if(! test -s $msgfile){
+		# ^D on an empty line leaves -- unless the last turn asked
+		# a question.  Answers end at Enter, so a ^D typed after
+		# one, as messages need, is still queued and lands here.
+		if(~ $#asked 0)
 			done=1
 		if not {
-		cmd=$first(1)
+			asked=()
+			echo '' >[1=2]
+			echo '(^D ignored just after a question; ^D again exits)' >[1=2]
+		}
+	}
+	if not {
+		asked=()
+		# read first line for command detection; it may be blank
+		first=`{sed 1q $msgfile}
+		if(! grep -s '[^ 	]' $msgfile)
+			echo '(blank message ignored)' >[1=2]
+		if not {
+		cmd=()
+		if(! ~ $#first 0)
+			cmd=$first(1)
 
 		if(~ $cmd /quit /exit)
 			done=1
@@ -1141,15 +1457,19 @@ while(~ $done 0){
 		if not {
 			# Start the streaming reader first so it is blocked in
 			# open() before we write the prompt.
+			approver &
+			okpid=$apid
 			cat $sess/stream &
 			cpid=$apid
 			if(cat $msgfile > $sess/prompt){
+				stopapprover
 				wait $cpid
 				echo '' >[1=2]
 				acctround
 				stopreport 1
 			}
 			if not {
+				stopapprover
 				# The prompt write failed.  Two very different
 				# reasons:
 				#
